@@ -85,7 +85,7 @@
       this._findGenres();
     }
 
-    // With data/index.json (made by tools/build-index.html) the songs, their places and neighbours
+    // With data/index.json (the Rebuild map button on tools/index.html) the songs, their places and neighbours
     // are there at once and the model only reads what is new (visitors). Without it, every song is
     // read and the map laid out here, which is fine for a few hundred songs.
     async _start() {
@@ -218,7 +218,7 @@
       return at.some(s => s && s.indexed);
     }
 
-    // What tools/build-index.html saves as data/index.json.
+    // What the Rebuild map button on tools/index.html saves as data/index.json.
     exportIndex() {
       const list = this.songs.filter(s => s.tvec), at = new Map(list.map((s, i) => [s, i]));
       const round = x => Math.round(x * 10) / 10;
