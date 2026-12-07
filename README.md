@@ -19,7 +19,7 @@ Each person owns different files, so pulls rarely clash.
 | Engine: songs, search, recommendations, the map | `engine/engine.js` |
 | Screen flow (states 0–5 from the storyboard) | `sketch.js` |
 | Screens | `screens/*.js`, `style.css`, `assets/` |
-| Song data | `data/songs.csv`, `data/catalog.csv`, `tools/` |
+| Song data | `data/songs.csv`, `tools/` |
 
 The screens use the engine only through `music`, and its functions are listed in [docs/ENGINE.md](docs/ENGINE.md). If you need something the engine does not do, ask its owner rather than editing `engine.js`. The song columns are in [docs/DATA.md](docs/DATA.md).
 
@@ -30,16 +30,15 @@ The screens in `screens/` are plain placeholders that already run the whole flow
 ```
 index.html            loads everything
 sketch.js             which screen is showing; mouse and keys
-screens/machine.js    #1 machine, #2 input panel with song suggestions
+screens/machine.js    #1 machine (노래 넣기, 지도 보기), #2 input panel with song suggestions
 screens/map.js        #3 flying to the map, #4 map, #5 song details
 screens/result.js     #6 ready to draw, #7 today's song
 engine/engine.js      the music engine
-data/songs.csv        the team's own songs
-data/catalog.csv      about 2,700 well-known Korean songs, labelled by AI
+data/songs.csv        every song: about 2,700 well-known Korean songs plus the team's picks
 data/index.json       every song read and placed on the map ahead of time
 data/visitors.json    visitors' songs saved from the exhibition computer
 tools/index.html      the song data page: visitors, AI labels, rebuilding the map
-tools/*.py            scripts that made catalog.csv (not needed day to day)
+tools/make_catalog.py adds more songs with AI (optional, needs Python)
 libraries/p5.min.js   p5.js 1.10
 ```
 

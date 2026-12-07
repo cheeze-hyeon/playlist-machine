@@ -1,9 +1,6 @@
 # Song data
 
-Two song lists, with the same columns:
-
-- `data/songs.csv`: the team's own picks. Edit it by hand (or export it from Google Sheets).
-- `data/catalog.csv`: about 2,700 well-known Korean songs, made and labelled by the scripts below, so the map has enough songs for neighbourhoods to form. When a song is in both, songs.csv wins.
+`data/songs.csv` holds every song, one row each: about 2,700 well-known Korean songs (so the map has enough songs for neighbourhoods to form) and the team's own picks. Keep the first row (the column names) as it is.
 
 | Column | |
 | --- | --- |
@@ -16,13 +13,11 @@ Two song lists, with the same columns:
 | `valence` | 0 (sad) to 1 (bright), optional |
 | `year` | release year, optional |
 | `youtube` | a link, optional |
-| `cover`, `preview` | album cover and 30-second preview (iTunes) |
+| `cover`, `preview` | album cover and 30-second preview (iTunes); the machine looks them up when empty |
 | `itunes`, `itunes_name`, `alt_name` | the song on iTunes, and other names for it, so a search for `Through the Night` finds 밤편지 |
-| `by` | who picked it (`wikidata` and `ai-list` in catalog.csv) |
+| `by` | who added it: a team member's name, or `wikidata`, `ai-list` or `starter` for the songs that came with the machine |
 
-The 32 rows of songs.csv marked `by = sample` are placeholders. Replace them with the team's list.
-
-From Google Sheets: use the same column names in row 1, then File → Download → CSV, and save the file as `data/songs.csv`.
+To add the team's picks, add rows with your name under `by`. Leave the labels empty if you like: the song data page fills them in. A song that is already there only needs its description or tags improved.
 
 ## The song data page
 
@@ -30,23 +25,18 @@ Everything below is done with buttons on `tools/index.html`: open the machine wi
 
 1. **Choose data folder**: pick the repo's `data` folder once, and the page saves files straight into it. (Without it, files download and you move them into `data/`.)
 2. **Visitors**: *Add them to visitors.json* copies the visitors this computer's machine has kept into `data/visitors.json`. *Forget them on this computer* clears them (after asking).
-3. **Label songs with AI**: paste an OpenAI key and press *Label empty songs*. It fills any empty genre, tags, description, energy and valence in songs.csv and catalog.csv with gpt-5.4-mini (150 songs per request, about 4 cents per 100 songs), never overwrites what is there, and lists the songs the AI does not know so you can describe them yourself. The key stays in that browser (only if you tick *remember*) and is never saved in the repo.
+3. **Label songs with AI**: paste an OpenAI key and press *Label empty songs*. It fills any empty genre, tags, description, energy and valence with gpt-5.4-mini (150 songs per request, about 4 cents per 100 songs), never overwrites what is there, and lists the songs the AI does not know so you can describe them yourself. The key stays in that browser (only if you tick *remember*) and is never saved in the repo.
 4. **Rebuild the map**: reads every song with the language model and saves `index.json` (about a minute and a half for 2,700 songs).
 5. Commit the changed files in `data/` (GitHub Desktop, VS Code, or github.com → Add file → Upload files).
 
-You don't have to rebuild the map for a few new songs: the machine reads new and changed songs itself when it starts, at about 20 ms a song. Covers and previews for songs without them are looked up on iTunes by the machine when a song is shown.
-
-Scripts, optional: `tools/label_songs.py` does the same labelling from the terminal and can fill covers and previews in bulk; `tools/make_catalog.py` made catalog.csv. Both need Python 3 and an OpenAI key in `secrets.env` next to the repo folder.
+You don't have to rebuild the map for a few new songs: the machine reads new and changed songs itself when it starts, at about 20 ms a song.
 
 The AI does not know every song well, especially smaller indie songs. Read the descriptions of the songs you care about and fix the wrong ones.
 
-## How catalog.csv was made (2026-12-07)
+`data/visitors.json` is written by the song data page, not by hand.
 
-`python3 tools/make_catalog.py --wikidata wikidata_songs.json` merged two sources and removed duplicates:
+## Adding many songs at once (optional)
 
-- Wikidata: Korean songs and singles found in at least two Wikipedia languages, with Korean and English titles.
-- gpt-5.4-mini lists: each year's big hits from 1990 to 2025, and the best-known songs of each genre. `--more` added extra indie, folk, band, hip-hop and R&B lists for balance.
+`python3 tools/make_catalog.py` asks gpt-5.4-mini for lists of hits (each year from 1990 to 2025, and the best-known songs of each genre), skips songs already in songs.csv, labels the new ones and adds only those the model knows. It never changes existing rows. Your own list request works too: `--ask "한국 크리스마스 노래 50곡"`. Check with `--dry-run` first: lists can bring in songs that are not Korean. It needs Python 3 and an OpenAI key in `secrets.env` next to the repo folder (`OPENAI_API_KEY=sk-...`). Then press *Rebuild map*.
 
-Then `label_songs.py --csv data/catalog.csv --itunes 0` labelled them (2,673 songs kept, 628 dropped as unknown). Everything together cost about $1.25.
-
-`data/visitors.json` is written by the machine (`music.download()`), not by hand.
+The first 2,700 songs (2026-12-07) came from Wikidata (Korean songs and singles found in at least two Wikipedia languages) and gpt-5.4-mini lists, labelled the same way; 628 songs the model did not know were left out. It cost about $1.25.
