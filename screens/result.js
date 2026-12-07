@@ -11,10 +11,16 @@ function drawReady() {
 }
 
 let player = null;   // the 30-second preview that is playing
+let cover = null;    // the album cover of today's song
 
 function pickTodaysSong() {
   stopListening();
   todaysSong = music.pick(mySong);
+  cover = null;
+  // most catalog songs get their cover and preview from iTunes only when shown
+  music.details(todaysSong.song, song => {
+    if (song.cover) loadImage(song.cover, img => { if (todaysSong && todaysSong.song === song) cover = img; });
+  });
   goTo(5);
 }
 
@@ -41,6 +47,7 @@ function drawResult() {
   noStroke();
   fill(255, 248, 240);
   rect(x, y, w, 220, 16);
+  if (cover) image(cover, width / 2 - 60, y - 140, 120, 120);
   textAlign(CENTER, TOP);
   fill(120);
   textSize(14);

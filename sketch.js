@@ -3,8 +3,10 @@
 // Each screen lives in screens/. They all use the engine through `music` (see docs/ENGINE.md).
 
 let music;              // the music engine: songs, recommendations, the map
-let songsTable;         // data/songs.csv
+let songsTable;         // data/songs.csv: the team's songs
+let catalogTable;       // data/catalog.csv: a few thousand well-known songs
 let visitorsData;       // data/visitors.json: earlier visitors' songs
+let indexData;          // data/index.json: the songs read and placed ahead of time
 let state = 0;
 let mySong = null;      // the song this visitor put in
 let todaysSong = null;  // the song they drew: { song, why, ... }
@@ -12,12 +14,14 @@ let buttons = [];       // clickable areas drawn this frame (see addButton)
 
 function preload() {
   songsTable = loadTable('data/songs.csv', 'csv', 'header');
+  catalogTable = loadTable('data/catalog.csv', 'csv', 'header');
   visitorsData = loadJSON('data/visitors.json');
+  indexData = loadJSON('data/index.json');
 }
 
 function setup() {
   createCanvas(windowWidth, windowHeight);
-  music = new MusicEngine(songsTable, { visitors: visitorsData });
+  music = new MusicEngine([songsTable, catalogTable], { visitors: visitorsData, index: indexData });
 }
 
 function draw() {

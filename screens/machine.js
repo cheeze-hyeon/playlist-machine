@@ -6,7 +6,10 @@ let form;         // the inputs on #2
 
 function drawMachine() {
   background(250, 236, 242);
-  if (frameCount % 300 === 1) shelf = music.randomSongs(9);
+  if (frameCount % 300 === 1) {
+    shelf = music.randomSongs(9, { withCover: true });
+    shelf = shelf.concat(music.randomSongs(9 - shelf.length));
+  }
   const w = min(420, width * 0.8), h = min(520, height * 0.75);
   const x = (width - w) / 2, y = (height - h) / 2;
   noStroke();
