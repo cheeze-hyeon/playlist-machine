@@ -1,0 +1,9 @@
+.DS_Store
+.vscode/
+.claude/
+.env
+*.env
+secrets*
+token*.txt
+__pycache__/
+node_modules/

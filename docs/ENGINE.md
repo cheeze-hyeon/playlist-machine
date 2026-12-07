@@ -1,0 +1,139 @@
+# Engine
+
+`engine/engine.js` adds one thing to the page: `MusicEngine`. `sketch.js` makes one and keeps it in `music`:
+
+```js
+function preload() {
+  songsTable = loadTable('data/songs.csv', 'csv', 'header');
+  visitorsData = loadJSON('data/visitors.json');
+}
+
+function setup() {
+  createCanvas(windowWidth, windowHeight);
+  music = new MusicEngine(songsTable, { visitors: visitorsData });
+}
+```
+
+Songs can be used at once. Matching gets much better once the language model has loaded: `music.ready` turns `true`, and `music.status` says what is happening (`loading language model 40%`, `ready`). `music.onReady(callback)` runs `callback` when it is ready.
+
+## How it works
+
+Every song becomes a vector (a list of 384 numbers) made from its description, visitors' comments and tags. A small multilingual language model running in the browser (multilingual-e5-small) does this, so a visitor's sentence is placed in 20–40 ms. Songs whose vectors point the same way are similar. Recommendations are the most similar songs. The map puts similar songs next to each other and, gently, gathers each genre in its own area. The engine makes no paid calls. Without internet on the first start, a simple word matcher stands in for the model.
+
+## A song
+
+| Field | What it is |
+| --- | --- |
+| `id` | `title\|artist`, lower case, no spaces. Stable. |
+| `title`, `artist` | |
+| `genre`, `genres` | the first genre, and all of them |
+| `tags` | `['청량', '여름']`, without `#` |
+| `description` | from songs.csv |
+| `comments` | visitors' sentences: `[{ text, by, time }]` |
+| `stats` | `{ energy, valence }`, 0 to 1, when songs.csv has them |
+| `cover` | album cover image URL (`loadImage(song.cover)`) |
+| `preview` | 30-second preview audio URL (`new Audio(song.preview).play()`) |
+| `youtube`, `by` | from songs.csv |
+| `visitor` | `true` if a visitor added it |
+| `x`, `y` | place on the map. Use `music.screenPos(song)` for the screen. |
+
+Read songs, but do not change them.
+
+## Adding music
+
+**`music.suggest(text, callback)`** gives song suggestions while someone types a title. `callback(list)` runs at once with songs already in the machine, and again a moment later with songs found online (iTunes, with covers and previews). Call it on every keystroke; it waits until typing pauses. Each item:
+
+```js
+{ title, artist, genre, cover, preview, itunes, song }   // song: set when it is already in the machine
+```
+
+iTunes often gives English titles (`Through the Night · IU` for 밤편지). Songs in songs.csv keep their Korean titles and come first. iTunes allows about 20 searches a minute from one computer; past that, only the machine's own songs show for a minute.
+
+**`music.addSong(entry, callback)`** adds a visitor's song.
+
+```js
+music.addSong({
+  ...chosenSuggestion,                 // optional: brings cover, preview, iTunes id
+  title: 'Blue Hour', artist: 'TXT',
+  genre: ['댄스/POP'],                  // a string or a list
+  comment: '여름 저녁 노을처럼 설레는 노래',   // the visitor's sentence: this is what places the song
+}, song => {
+  mySong = song;
+});
+```
+
+If the song is already in the machine, the comment joins that song, so there are no duplicates. It takes about 50 ms. Visitors are saved in the browser, so they stay after a reload.
+
+## Pulling music
+
+| | |
+| --- | --- |
+| `music.songs` | all songs |
+| `music.getSong(id)` | one song by id |
+| `music.findSong(title, artist)` | one song; ignores spaces and case; artist optional |
+| `music.getSongs({ genre, tag, visitor })` | a filtered list |
+| `music.randomSongs(n, filter)` | `n` random songs, e.g. for the machine window |
+| `music.genres` | genre names, in map order |
+| `music.links` | guestbook lines `[{ from, to, time }]` (song ids) |
+
+## Recommendations
+
+**`music.recommend(song, options)`**: the best matches, best first: `[{ song, similarity, score, why, sharedTags, sameGenre }]`.
+
+**`music.pick(song, options)`**: one match drawn at random (better matches are likelier), never the same one twice in a visit. It also draws a guestbook line on the map from `song` to the pick; drawing again replaces that line. Use it for 오늘의 곡 뽑기 and 다른 곡 다시 뽑기.
+
+**`await music.search('비 오는 날 듣기 좋은 노래', options)`**: like `recommend`, from a sentence.
+
+**`music.newVisitor()`**: starts a fresh visit (`addSong` does this too).
+
+Options: `count` (5), `serendipity` (0 to 1, default 0.3: 0 = only the closest songs, 1 = a wider draw that favours other genres), `genre` (only this genre), `exclude` (songs or ids), `record: false` (`pick` only: no guestbook line).
+
+`why` is a short Korean reason, such as `#청량 태그가 같아요`, `분위기가 가장 비슷한 곡이에요`, or `다른 장르에서 골라 봤어요`. Use `similarity`, `sharedTags` and `sameGenre` to write your own.
+
+## The map
+
+**`music.drawMap(options)`** draws every song: similar songs close together, lines to each song's closest songs, and gold guestbook lines. Call it in `draw()`. It does not draw a background.
+
+| Option | |
+| --- | --- |
+| `area` | `{ x, y, w, h }`: draw in part of the canvas (default: all of it) |
+| `target` | a `createGraphics()` to draw into |
+| `highlight` | a song or a list: a pulsing ring and its name |
+| `hide` | a song or a list (e.g. while it flies in) |
+| `labels` | `'auto'` (names when zoomed in), `true`, `false` |
+| `lineColor`, `linkColor`, `highlightColor`, `textColor`, `nodeStroke` | any p5 color |
+
+Camera and mouse:
+
+| | |
+| --- | --- |
+| `music.songAt(mouseX, mouseY)` | the song under the mouse, or `null` |
+| `music.screenPos(song)` | `{ x, y }` on screen, for popups and fly-in animations |
+| `music.zoomAt(x, y, factor)`, `music.panBy(dx, dy)` | zoom and drag |
+| `music.fit()`, `music.focus(song, zoom)` | show everything, or glide to a song |
+| `music.genreColor(genre)` | the genre's color |
+
+## Saving visitors
+
+| | |
+| --- | --- |
+| `music.download()` | saves all visitors and guestbook lines as `visitors.json`; commit it to `data/` |
+| `music.reset()` | forgets this browser's visitors (`data/visitors.json` stays) |
+
+## Options
+
+```js
+new MusicEngine(data, {
+  visitors: null,      // earlier visitors (data/visitors.json)
+  genrePull: 0.02,     // 0: place songs by similarity only, no genre areas
+  lines: 3,            // lines from each song to its closest songs (0: none)
+  colors: { '발라드': '#5fbf8f' },   // or a list, in genre order
+  genres: null,        // genre order around the map
+  float: true,         // songs drift gently
+  online: true,        // suggest() searches iTunes
+  model: 'Xenova/multilingual-e5-small',   // false: no download, word matching only
+  storageKey: 'playlist-machine',
+});
+```
+
+`data` can be a p5.Table, CSV text, or a list of row objects.
