@@ -50,9 +50,3 @@ libraries/p5.min.js   p5.js 1.10
 3. Commit small, one change at a time, with a short English message: `Add genre buttons to input panel`.
 4. `git pull` again, then `git push`.
 5. Never commit keys or passwords. Keep large audio and video out of git; songs play from their preview links.
-
-## On the day
-
-Nothing needs to be run. Open the machine with Live Server; visitors' songs are read and placed as they come in, and kept in that browser.
-
-At the end of the day, open the song data page (the machine's address with `/tools/` at the end) in the same browser and press **Add them to visitors.json**, then commit `data/visitors.json`. The same page labels new songs with AI and rebuilds the map, all with buttons; see [docs/DATA.md](docs/DATA.md).
