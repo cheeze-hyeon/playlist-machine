@@ -1,0 +1,819 @@
+// engine.js: the music engine for PLAYLIST MACHINE.
+//
+// The rest of the app talks to it only through the MusicEngine API (docs/ENGINE.md),
+// so this file can change inside without breaking the screens. It adds one global: MusicEngine.
+//
+// How it works
+//   Every song becomes a vector (a list of numbers) made from its words: description,
+//   visitors' comments and tags. A small multilingual language model (multilingual-e5-small,
+//   about 120 MB, cached by the browser) does this, so a visitor's sentence is placed in real
+//   time (20-30 ms). The average song vector is subtracted so that songs differ more clearly.
+//   Number columns in songs.csv (energy, valence, acoustic, tempo) are added on when present.
+//   Similar songs have vectors that point the same way (cosine similarity).
+//   recommend() ranks songs by similarity; serendipity widens the draw and favours other genres.
+//   The map is drawn from the same vectors: each song is pulled toward its most similar songs
+//   (and, a little, toward its genre's spot; genrePull: 0 turns that off).
+//   Until the model has loaded, or with no internet, a simple word matcher stands in.
+//   suggest() finds songs while someone types, in the machine and online (iTunes Search, no key).
+
+(function () {
+  'use strict';
+
+  const LIBRARY = 'https://cdn.jsdelivr.net/npm/@huggingface/transformers@4.3.2';
+  const DEFAULTS = {
+    model: 'Xenova/multilingual-e5-small',   // false: never download, use the word matcher
+    stats: ['energy', 'valence', 'acoustic', 'tempo'],      // number columns used when present
+    statsWeight: 0.35,     // how much those numbers count next to the words
+    genres: null,          // genre order around the map; default: in the order the data has them
+    colors: ['#9b8cf2', '#5fbf8f', '#f28fb3', '#f2b84b', '#6fb2f2', '#c08cf2', '#f29a6f'],
+    lines: 3,              // lines drawn from each song to its closest songs (0: none)
+    genrePull: 0.02,       // how strongly songs gather around their genre's spot (0: by similarity only)
+    float: true,           // songs drift gently on the map
+    visitors: null,        // earlier visitors to show, as saved by download() (data/visitors.json)
+    online: true,          // suggest() also searches iTunes
+    country: 'US',         // iTunes store to search; the US store has most Korean songs
+    genreMap: {            // iTunes genre -> our genre, for suggestions; K-Pop is left to the visitor
+      'Pop': '댄스/POP', 'Dance': '댄스/POP', 'Electronic': '댄스/POP',
+      'Hip-Hop/Rap': '힙합/R&B', 'R&B/Soul': '힙합/R&B',
+      'Rock': '밴드/록', 'Alternative': '밴드/록', 'Hard Rock': '밴드/록', 'Metal': '밴드/록', 'Punk': '밴드/록',
+      'Singer/Songwriter': '인디/포크', 'Folk': '인디/포크', 'Indie Pop': '인디/포크', 'Acoustic': '인디/포크',
+      'Ballad': '발라드',
+    },
+    storageKey: 'playlist-machine',
+  };
+  const SPRINGS = 6;       // on the map, each song is pulled toward this many similar songs
+  const WORD_DIM = 512;
+
+  class MusicEngine {
+    constructor(data, options = {}) {
+      this.options = { ...DEFAULTS, ...options };
+      this.ready = false;
+      this.status = 'starting';
+      this.view = { x: 0, y: 0, zoom: 1 };
+      this._rows = rowsOf(data);
+      this._model = null;
+      this._goal = null;
+      this._area = null;
+      this._fitted = false;
+      this._picked = new Set();
+      this._lastLink = null;
+      this._waiting = [];
+      this._suggestTicket = 0;
+      this._build();
+      this._whenReady = this._start();
+    }
+
+    // ---------- loading ----------
+
+    onReady(callback) {
+      if (this.ready) callback(this);
+      else this._waiting.push(callback);
+    }
+
+    // Songs from songs.csv, then earlier visitors (data/visitors.json), then this browser's visitors.
+    _build() {
+      this.songs = [];
+      this._byId = new Map();
+      for (const row of this._rows) this._merge(row, false);
+      const archive = this.options.visitors || {};
+      this._local = this._load();
+      this._entries = dedupe([...(archive.entries || []), ...this._local.entries], e => e.time + '|' + e.title);
+      for (const entry of this._entries) this._merge(entry, true);
+      this.links = dedupe([...(archive.links || []), ...this._local.links], l => l.time + '|' + l.from)
+        .filter(l => this._byId.has(l.from) && this._byId.has(l.to));
+      this._findGenres();
+    }
+
+    async _start() {
+      this._attach(this.songs, this.songs.map(s => wordVector(songText(s))), true);   // usable right away
+      this.layout();
+      if (this.options.model) {
+        await this._loadModel();
+        if (this._model) {
+          try {
+            this._attach(this.songs, await this._embed(this.songs.map(songText)), true);
+            this.layout();
+          } catch (err) {
+            console.warn('MusicEngine: the language model failed, using simple word matching.', err);
+            this._model = null;
+          }
+        }
+      }
+      this.ready = true;
+      this.status = this._model ? 'ready' : 'ready (simple word matching)';
+      this._waiting.forEach(f => f(this));
+      this._waiting = [];
+    }
+
+    async _loadModel() {
+      try {
+        this.status = 'loading language model';
+        const lib = await import(LIBRARY);
+        lib.env.allowLocalModels = false;
+        this._model = await lib.pipeline('feature-extraction', this.options.model, {
+          dtype: 'q8',
+          progress_callback: e => {
+            if (e.status === 'progress' && /\.onnx$/.test(e.file || '')) {
+              this.status = `loading language model ${Math.round(e.progress)}%`;
+            }
+          },
+        });
+      } catch (err) {
+        console.warn('MusicEngine: could not load the language model, using simple word matching.', err);
+        this._model = null;
+      }
+    }
+
+    // Turns texts into unit vectors with the model; remembers them in the browser.
+    async _embed(texts) {
+      const prefix = /e5/i.test(this.options.model) ? 'query: ' : '';   // e5 models expect this
+      texts = texts.map(t => prefix + t);
+      const store = `${this.options.storageKey}:vectors:${this.options.model}`;
+      let cache = {};
+      try { cache = JSON.parse(localStorage.getItem(store)) || {}; } catch (e) { /* none yet */ }
+      const out = texts.map(t => (cache[textKey(t)] ? decode(cache[textKey(t)]) : null));
+      const todo = texts.map((t, i) => i).filter(i => !out[i]);
+      for (let k = 0; k < todo.length; k += 16) {
+        const batch = todo.slice(k, k + 16);
+        if (todo.length > 16) this.status = `reading songs ${k}/${todo.length}`;
+        const result = await this._model(batch.map(i => texts[i]), { pooling: 'mean', normalize: true });
+        const rows = result.tolist();
+        batch.forEach((i, j) => {
+          out[i] = Float32Array.from(rows[j]);
+          cache[textKey(texts[i])] = encode(out[i]);
+        });
+      }
+      if (todo.length) {
+        try { localStorage.setItem(store, JSON.stringify(cache)); } catch (e) { /* storage full: fine */ }
+      }
+      return out;
+    }
+
+    _textVectors(texts) {
+      return this._model ? this._embed(texts) : Promise.resolve(texts.map(wordVector));
+    }
+
+    // song.vec = the text vector minus the average song, with the number columns added on, length 1.
+    // recenter: work out the average again (when every song is read at once).
+    _attach(list, textVectors, recenter = false) {
+      if (!list.length) return;
+      if (recenter) this._mean = average(textVectors);
+      const mean = this._mean && this._mean.length === textVectors[0].length ? this._mean : null;
+      const names = this.options.stats, w = this.options.statsWeight / Math.sqrt(names.length || 1);
+      list.forEach((song, i) => {
+        const v = unit(Float32Array.from(textVectors[i], (x, j) => x - (mean ? mean[j] : 0)));
+        const out = new Float32Array(v.length + names.length);
+        out.set(v);
+        names.forEach((name, j) => {
+          const x = song.stats[name];
+          out[v.length + j] = x === undefined ? 0 : (x - 0.5) * 2 * w;
+        });
+        song.vec = unit(out);
+      });
+    }
+
+    // ---------- adding music ----------
+
+    // entry: { title, artist, genre, tags, comment, by } and, from a suggestion, { cover, preview, itunes }.
+    // genre and tags: a string or a list. You can pass a suggestion from suggest() with a comment added.
+    // Resolves to the song (an existing one when it is already in the machine).
+    addSong(entry, callback) {
+      const job = this._whenReady.then(async () => {
+        const e = {
+          title: clean(entry.title), artist: clean(entry.artist),
+          genre: listOf(entry.genre ?? entry.genres), tags: listOf(entry.tags),
+          comment: clean(entry.comment ?? entry.description), by: clean(entry.by), time: Date.now(),
+        };
+        for (const k of ['cover', 'preview', 'itunes', 'youtube']) if (clean(entry[k])) e[k] = clean(entry[k]);
+        if (!e.title) throw new Error('addSong needs a title');
+        const known = (entry.song && this._song(entry.song)) || this._byItunes(e.itunes, `${e.title} · ${e.artist}`)
+          || this.findSong(e.title, e.artist);
+        if (known) { e.title = known.title; e.artist = known.artist; }
+        const song = this._merge(e, true);
+        this._entries.push(e);
+        this._local.entries.push(e);
+        this._save();
+        this._findGenres();
+        this._attach([song], await this._textVectors([songText(song)]));
+        this._findNear(this.songs);
+        if (!known) this._place(song);
+        this.newVisitor();
+        return song;
+      });
+      if (callback) job.then(callback, err => console.error(err));
+      return job;
+    }
+
+    _merge(row, visitor) {
+      row = lowerKeys(row);
+      const title = clean(row.title);
+      if (!title) return null;
+      const artist = clean(row.artist);
+      let song = this.findSong(title, artist);
+      if (!song) {
+        song = {
+          id: squash(title) + '|' + squash(artist), title, artist, genre: '', genres: [], tags: [],
+          description: '', comments: [], stats: readStats(row, this.options.stats),
+          youtube: '', cover: '', preview: '', itunes: '', itunes_name: '', by: clean(row.by), visitor,
+          x: 0, y: 0, vec: null, near: [],
+        };
+        const r = rand(song.id);
+        song._phase = [r() * 6.28, r() * 6.28];
+        this.songs.push(song);
+        this._byId.set(song.id, song);
+      }
+      if (!song.artist && artist) song.artist = artist;
+      for (const k of ['description', 'youtube', 'cover', 'preview', 'itunes', 'itunes_name']) {
+        if (!song[k]) song[k] = clean(row[k]);
+      }
+      song.genres = unique([...song.genres, ...listOf(row.genre ?? row.genres)]);
+      song.genre = song.genres[0] || '';
+      song.tags = unique([...song.tags, ...listOf(row.tags)]);
+      const comment = clean(row.comment);
+      if (comment) song.comments.push({ text: comment, by: clean(row.by), time: row.time || null });
+      return song;
+    }
+
+    _findGenres() {
+      const found = unique(this.songs.flatMap(s => s.genres));
+      this.genres = this.options.genres ? unique([...this.options.genres, ...found]) : found;
+    }
+
+    // ---------- pulling music ----------
+
+    getSong(id) {
+      return this._byId.get(id) || null;
+    }
+
+    findSong(title, artist = '') {
+      const t = squash(title), a = squash(artist);
+      const same = this.songs.filter(s => squash(s.title) === t);
+      const exact = same.find(s => squash(s.artist) === a);
+      if (exact) return exact;
+      return same.length === 1 && (!a || !same[0].artist) ? same[0] : null;
+    }
+
+    // filter: { genre, tag, visitor: true/false }
+    getSongs(filter = {}) {
+      const tag = clean(filter.tag).replace(/^#/, '');
+      return this.songs.filter(s =>
+        (!filter.genre || s.genres.includes(filter.genre)) &&
+        (!tag || s.tags.includes(tag)) &&
+        (filter.visitor === undefined || s.visitor === filter.visitor));
+    }
+
+    // Suggestions while someone types a title: songs already in the machine first, then songs found
+    // online (iTunes Search: cover art and a 30-second preview, but often English titles).
+    // callback(list) runs at once with the machine's songs, and again when the online results arrive.
+    // Each item: { title, artist, genre, cover, preview, itunes, itunesGenre, song }; song is set when
+    // it is already in the machine. Pass the item to addSong (with a comment) to add it.
+    suggest(text, callback, options = {}) {
+      const q = squash(text), count = options.count || 8;
+      clearTimeout(this._suggestTimer);
+      const ticket = ++this._suggestTicket;
+      if (!q) return callback([]);
+      const fromSong = s => ({
+        title: s.title, artist: s.artist, genre: s.genre, cover: s.cover, preview: s.preview,
+        itunes: s.itunes, itunesGenre: '', song: s,
+      });
+      const local = this.songs
+        .filter(s => squash(s.title).includes(q) || squash(s.artist + s.title).includes(q))
+        .sort((a, b) => squash(b.title).startsWith(q) - squash(a.title).startsWith(q))
+        .slice(0, count).map(fromSong);
+      callback(local);
+      if (!this.options.online) return;
+      this._suggestTimer = setTimeout(async () => {
+        try {
+          const url = 'https://itunes.apple.com/search?media=music&entity=song&limit=15' +
+            `&country=${this.options.country}&term=${encodeURIComponent(text)}`;
+          const data = await (await fetch(url)).json();
+          if (ticket !== this._suggestTicket) return;   // they kept typing
+          const list = [...local], seen = new Set(local.map(x => x.song.id));
+          const results = (data.results || []).filter(r => !/karaoke|instrumental/i.test(r.primaryGenreName));
+          for (const r of results) {
+            const known = this._byItunes(r.trackId, `${r.trackName} · ${r.artistName}`) || this.findSong(r.trackName, r.artistName);
+            const key = known ? known.id : squash(r.trackName) + '|' + squash(r.artistName);
+            if (seen.has(key)) continue;
+            seen.add(key);
+            list.push(known ? fromSong(known) : {
+              title: r.trackName, artist: r.artistName, genre: this._mapGenre(r.primaryGenreName),
+              cover: (r.artworkUrl100 || '').replace('100x100bb', '600x600bb'), preview: r.previewUrl || '',
+              itunes: String(r.trackId), itunesGenre: r.primaryGenreName || '', song: null,
+            });
+          }
+          callback(list.slice(0, count));
+        } catch (err) { /* offline: the machine's own songs are all we have */ }
+      }, options.wait ?? 250);
+    }
+
+    // A song in the machine by its iTunes id, or by its iTunes 'title · artist' (songs.csv column itunes_name)
+    _byItunes(id, name) {
+      const n = squash(name);
+      return this.songs.find(s => (id && s.itunes === String(id)) || (n && squash(s.itunes_name) === n)) || null;
+    }
+
+    _mapGenre(itunesGenre) {
+      const g = this.options.genreMap[itunesGenre] || '';
+      return this.genres.includes(g) ? g : '';
+    }
+
+    randomSongs(count, filter = {}) {
+      const list = this.getSongs(filter);
+      for (let i = list.length - 1; i > 0; i--) {
+        const j = Math.floor(Math.random() * (i + 1));
+        [list[i], list[j]] = [list[j], list[i]];
+      }
+      return list.slice(0, count);
+    }
+
+    // ---------- recommending ----------
+
+    // Best matches for a song, best first: [{ song, similarity, score, why, sharedTags, sameGenre }]
+    // options: { count: 5, serendipity: 0.3, genre: null, exclude: [] }
+    recommend(from, options = {}) {
+      const src = this._song(from);
+      return src ? this._rank(src, options) : [];
+    }
+
+    // Draws one song at random among the good matches, never the same one twice in a visit.
+    // Records a line on the map from `from` to the drawn song (options.record = false to skip).
+    pick(from, options = {}) {
+      const src = this._song(from);
+      if (!src) return null;
+      const serendipity = options.serendipity ?? 0.3;
+      const pool = skip => this._rank(src, {
+        ...options, count: 3 + Math.round(20 * serendipity), exclude: [...(options.exclude || []), ...skip],
+      });
+      let list = pool(this._picked);
+      if (!list.length) { this._picked.clear(); list = pool([]); }
+      if (!list.length) return null;
+      let r = Math.random() * list.reduce((t, c) => t + c.score, 0);
+      const choice = list.find(c => (r -= c.score) <= 0) || list[0];
+      this._picked.add(choice.song.id);
+      if (options.record !== false) this._record(src, choice.song);
+      return choice;
+    }
+
+    // Songs that match a free sentence, e.g. '비 오는 날 듣기 좋은 노래'. Resolves to a list like recommend().
+    async search(text, options = {}) {
+      await this._whenReady;
+      const probe = { id: '', title: '', artist: '', genre: '', genres: [], tags: [], stats: {} };
+      this._attach([probe], await this._textVectors([clean(text)]));
+      return this._rank(probe, options);
+    }
+
+    newVisitor() {
+      this._picked.clear();
+      this._lastLink = null;
+    }
+
+    _rank(src, options) {
+      const { count = 5, genre = null, exclude = [] } = options;
+      const serendipity = clamp(options.serendipity ?? 0.3, 0, 1);
+      const skip = new Set([...exclude].map(x => (typeof x === 'string' ? x : x.id)));
+      const all = this.songs.filter(s => s !== src).map(s => ({ song: s, similarity: dot(src.vec, s.vec) }));
+      const list = all.filter(c => !skip.has(c.song.id) && (!genre || c.song.genres.includes(genre)));
+      if (!list.length) return [];
+      const best = Math.max(...all.map(c => c.similarity));   // the closest song of all, drawn or not
+      const spread = 0.02 + 0.2 * serendipity;
+      for (const c of list) {
+        c.score = Math.exp((c.similarity - best) / spread);
+        if (src.genres.length && !c.song.genres.some(g => src.genres.includes(g))) c.score *= 1 + 2 * serendipity;
+        if (src.artist && squash(c.song.artist) === squash(src.artist)) c.score *= 0.4;
+        Object.assign(c, explain(src, c.song, c.similarity, best));
+      }
+      return list.sort((a, b) => b.score - a.score).slice(0, count);
+    }
+
+    _record(from, to) {
+      const link = { from: from.id, to: to.id, time: Date.now() };
+      const again = this._lastLink && this._lastLink.from === link.from;   // drew again: replace the line
+      for (const list of [this.links, this._local.links]) {
+        const i = again ? list.indexOf(this._lastLink) : -1;
+        if (i >= 0) list[i] = link;
+        else list.push(link);
+      }
+      this._lastLink = link;
+      this._save();
+    }
+
+    _song(x) {
+      if (!x) return null;
+      if (typeof x === 'string') return this.getSong(x) || this.findSong(x);
+      return this._byId.get(x.id) === x ? x : null;
+    }
+
+    // ---------- the map ----------
+
+    layout() {
+      this._findNear(this.songs);
+      const spread = this.options.genrePull > 0 ? 160 : 500;
+      for (const s of this.songs) {
+        const a = this._anchor(s.genre), r = rand(s.id);
+        s.x = a.x + (r() - 0.5) * spread;
+        s.y = a.y + (r() - 0.5) * spread;
+      }
+      const steps = 300;
+      for (let k = 0; k < steps; k++) this._relax(this.songs, 1 - k / steps);
+      this._fitted = false;
+    }
+
+    _findNear(list) {
+      for (const s of list) {
+        const scored = [];
+        for (const o of this.songs) if (o !== s) scored.push({ song: o, similarity: dot(s.vec, o.vec) });
+        scored.sort((a, b) => b.similarity - a.similarity);
+        s.near = scored.slice(0, SPRINGS);
+      }
+    }
+
+    _anchor(genre) {
+      const k = this.genres.indexOf(genre), n = this.genres.length;
+      if (k < 0 || n < 2 || !(this.options.genrePull > 0)) return { x: 0, y: 0 };
+      const angle = -Math.PI / 2 + (2 * Math.PI * k) / n;
+      return { x: 300 * Math.cos(angle), y: 300 * Math.sin(angle) };
+    }
+
+    // One step of the map: songs push each other apart, similar songs and genres pull together.
+    _relax(movers, heat) {
+      const maxStep = 1 + 25 * heat;
+      for (const s of movers) {
+        let fx = 0, fy = 0;
+        for (const o of this.songs) {
+          if (o === s) continue;
+          let dx = s.x - o.x, dy = s.y - o.y;
+          const d2 = dx * dx + dy * dy;
+          if (d2 > 90000) continue;
+          if (d2 < 0.01) { dx = Math.random() - 0.5; dy = Math.random() - 0.5; }
+          const d = Math.sqrt(Math.max(d2, 1)), push = 16000 / (d * d * d);
+          fx += dx * push;
+          fy += dy * push;
+        }
+        s.near.forEach((n, rank) => {
+          const pull = 0.06 / (1 + 0.5 * rank);
+          fx += (n.song.x - s.x) * pull;
+          fy += (n.song.y - s.y) * pull;
+        });
+        const a = this._anchor(s.genre), pull = this.options.genrePull > 0 ? this.options.genrePull : 0.002;
+        fx += (a.x - s.x) * pull;   // with genrePull 0, a faint pull to the middle keeps the map together
+        fy += (a.y - s.y) * pull;
+        const len = Math.hypot(fx, fy);
+        if (len > maxStep) { fx *= maxStep / len; fy *= maxStep / len; }
+        s.x += fx;
+        s.y += fy;
+      }
+    }
+
+    // A new song lands next to its closest songs; the rest of the map stays put.
+    _place(song) {
+      const a = this._anchor(song.genre), r = rand(song.id);
+      let x = 0, y = 0, total = 0;
+      song.near.slice(0, 4).forEach((n, rank) => {
+        const w = 1 / (1 + rank);
+        x += n.song.x * w;
+        y += n.song.y * w;
+        total += w;
+      });
+      if (total) { x /= total; y /= total; } else { x = a.x; y = a.y; }
+      const g = this.options.genrePull > 0 && total ? 0.25 : 0;
+      song.x = (1 - g) * x + g * a.x + (r() - 0.5) * 30;
+      song.y = (1 - g) * y + g * a.y + (r() - 0.5) * 30;
+      for (let k = 0; k < 60; k++) this._relax([song], 0.3 * (1 - k / 60));
+    }
+
+    // options: { target, area: {x, y, w, h}, highlight, hide, labels: 'auto' | true | false,
+    //            lineColor, linkColor, highlightColor, textColor, nodeStroke }
+    drawMap(options = {}) {
+      const g = options.target || window;
+      const area = options.area || { x: 0, y: 0, w: g.width, h: g.height };
+      this._area = area;
+      if (!this._fitted) this.fit(true);
+      if (this._goal) {
+        for (const k of ['x', 'y', 'zoom']) this.view[k] += (this._goal[k] - this.view[k]) * 0.12;
+        if (Math.abs(this._goal.zoom - this.view.zoom) < 0.001 && Math.hypot(this._goal.x - this.view.x, this._goal.y - this.view.y) < 0.5) this._goal = null;
+      }
+      const now = performance.now() / 1000;
+      const hide = setOf(options.hide), glow = setOf(options.highlight);
+      const pos = new Map(this.songs.map(s => [s, this._screen(s, now)]));
+      const shown = this.songs.filter(s => !hide.has(s));
+      const hover = this.songAt(options.mouseX ?? window.mouseX, options.mouseY ?? window.mouseY);
+      const ctx = g.drawingContext;
+
+      g.push();
+      ctx.save();
+      ctx.beginPath();
+      ctx.rect(area.x, area.y, area.w, area.h);
+      ctx.clip();
+
+      g.strokeWeight(1);
+      g.stroke(options.lineColor || 'rgba(130, 120, 180, 0.35)');
+      const drawn = new Set();
+      for (const s of shown) {
+        for (const n of s.near.slice(0, this.options.lines)) {
+          const pair = s.id < n.song.id ? s.id + '>' + n.song.id : n.song.id + '>' + s.id;
+          if (hide.has(n.song) || drawn.has(pair)) continue;
+          drawn.add(pair);
+          const a = pos.get(s), b = pos.get(n.song);
+          g.line(a.x, a.y, b.x, b.y);
+        }
+      }
+
+      g.strokeWeight(2.5);
+      g.stroke(options.linkColor || 'rgba(242, 184, 75, 0.9)');
+      for (const l of this.links) {
+        const from = this._byId.get(l.from), to = this._byId.get(l.to);
+        if (hide.has(from) || hide.has(to)) continue;
+        const a = pos.get(from), b = pos.get(to);
+        g.line(a.x, a.y, b.x, b.y);
+      }
+
+      g.strokeWeight(2);
+      g.stroke(options.nodeStroke || 255);
+      for (const s of shown) {
+        const p = pos.get(s);
+        g.fill(this.genreColor(s.genre));
+        g.circle(p.x, p.y, this._radius(s) * 2);
+      }
+
+      g.noFill();
+      g.stroke(options.highlightColor || '#f2b84b');
+      g.strokeWeight(3);
+      for (const s of glow) {
+        if (hide.has(s) || !pos.has(s)) continue;
+        const p = pos.get(s), pulse = 1 + 0.2 * Math.sin(now * 4);
+        g.circle(p.x, p.y, (this._radius(s) + 7) * 2 * pulse);
+      }
+
+      const labels = options.labels ?? 'auto';
+      g.noStroke();
+      g.fill(options.textColor ?? 60);
+      g.textAlign('left', 'center');
+      g.textSize(12);
+      for (const s of shown) {
+        const always = glow.has(s) || s === hover;
+        if (!always && (labels === false || (labels === 'auto' && this.view.zoom < 1.6))) continue;
+        const p = pos.get(s);
+        g.text(always && s.artist ? `${s.title} · ${s.artist}` : s.title, p.x + this._radius(s) + 5, p.y);
+      }
+
+      ctx.restore();
+      g.pop();
+    }
+
+    songAt(x, y) {
+      const a = this._area;
+      if (!a || x === undefined || x < a.x || y < a.y || x > a.x + a.w || y > a.y + a.h) return null;
+      const now = performance.now() / 1000;
+      let best = null, bestD = Infinity;
+      for (const s of this.songs) {
+        const p = this._screen(s, now), d = Math.hypot(p.x - x, p.y - y);
+        if (d < this._radius(s) + 5 && d < bestD) { best = s; bestD = d; }
+      }
+      return best;
+    }
+
+    screenPos(song) {
+      const s = this._song(song);
+      return s ? this._screen(s, performance.now() / 1000) : null;
+    }
+
+    fit(instant = false) {
+      const a = this._area;
+      if (!a || !this.songs.length) { this._fitted = false; return; }
+      const xs = this.songs.map(s => s.x), ys = this.songs.map(s => s.y);
+      const x0 = Math.min(...xs), x1 = Math.max(...xs), y0 = Math.min(...ys), y1 = Math.max(...ys);
+      const goal = {
+        x: (x0 + x1) / 2, y: (y0 + y1) / 2,
+        zoom: Math.min(a.w / (x1 - x0 + 120), a.h / (y1 - y0 + 120)),
+      };
+      if (instant) { this.view = goal; this._goal = null; } else this._goal = goal;
+      this._fitted = true;
+    }
+
+    focus(song, zoom = 2.5) {
+      const s = this._song(song);
+      if (s) this._goal = { x: s.x, y: s.y, zoom };
+    }
+
+    zoomAt(x, y, factor) {
+      const a = this._area;
+      if (!a) return;
+      const cx = a.x + a.w / 2, cy = a.y + a.h / 2, z = clamp(this.view.zoom * factor, 0.05, 20);
+      const mx = this.view.x + (x - cx) / this.view.zoom, my = this.view.y + (y - cy) / this.view.zoom;
+      this.view = { x: mx - (x - cx) / z, y: my - (y - cy) / z, zoom: z };
+      this._goal = null;
+    }
+
+    panBy(dx, dy) {
+      this.view.x -= dx / this.view.zoom;
+      this.view.y -= dy / this.view.zoom;
+      this._goal = null;
+    }
+
+    genreColor(genre) {
+      const colors = this.options.colors;
+      if (!Array.isArray(colors)) return colors[genre] || '#bbbbbb';
+      const k = this.genres.indexOf(genre);
+      return k < 0 ? '#bbbbbb' : colors[k % colors.length];
+    }
+
+    _radius(s) {
+      return (6 + 1.5 * Math.min(s.comments.length, 4)) * clamp(Math.sqrt(this.view.zoom), 0.8, 1.6);
+    }
+
+    _screen(s, now) {
+      const a = this._area || { x: 0, y: 0, w: window.width || 0, h: window.height || 0 };
+      const fx = this.options.float ? 3 * Math.sin(now * 0.7 + s._phase[0]) : 0;
+      const fy = this.options.float ? 3 * Math.sin(now * 0.6 + s._phase[1]) : 0;
+      return {
+        x: a.x + a.w / 2 + (s.x - this.view.x) * this.view.zoom + fx,
+        y: a.y + a.h / 2 + (s.y - this.view.y) * this.view.zoom + fy,
+      };
+    }
+
+    // ---------- keeping visitors' songs ----------
+
+    _load() {
+      try {
+        const d = JSON.parse(localStorage.getItem(this.options.storageKey + ':visitors'));
+        if (d && d.version === 1) return { entries: d.entries || [], links: d.links || [] };
+      } catch (e) { /* nothing saved */ }
+      return { entries: [], links: [] };
+    }
+
+    // Only this browser's new visitors are kept here; earlier ones come from data/visitors.json.
+    _save() {
+      try {
+        localStorage.setItem(this.options.storageKey + ':visitors', JSON.stringify({ version: 1, ...this._local }));
+      } catch (e) {
+        console.warn('MusicEngine: could not save visitors in this browser.', e);
+      }
+    }
+
+    // Saves all visitors (earlier ones and this browser's) as visitors.json. Commit it to
+    // data/visitors.json and every copy of the machine shows them.
+    download(filename = 'visitors.json') {
+      const data = { version: 1, savedAt: new Date().toISOString(), entries: this._entries, links: this.links };
+      const a = document.createElement('a');
+      a.href = URL.createObjectURL(new Blob([JSON.stringify(data, null, 2)], { type: 'application/json' }));
+      a.download = filename;
+      a.click();
+    }
+
+    // Forgets this browser's visitors (data/visitors.json stays). Resolves when the map is redrawn.
+    async reset() {
+      this._local = { entries: [], links: [] };
+      this._save();
+      this.newVisitor();
+      await this._whenReady;
+      this._build();
+      this._attach(this.songs, await this._textVectors(this.songs.map(songText)), true);
+      this.layout();
+    }
+  }
+
+  // ---------- helpers ----------
+
+  // The words a song is read from. Tested on the sample songs: description + tags matched
+  // best; adding the genre name did not help (the map uses the genre separately).
+  function songText(s) {
+    const parts = [s.description, ...s.comments.map(c => c.text), s.tags.join(', ')].filter(Boolean);
+    if (!s.description && !s.comments.length) parts.unshift(s.title, s.genres.join(', '));
+    return parts.filter(Boolean).join('. ');
+  }
+
+  function explain(src, song, similarity, best) {
+    const sharedTags = song.tags.filter(t => src.tags.includes(t));
+    const sameGenre = song.genres.some(g => src.genres.includes(g));
+    let why;
+    if (sharedTags.length) why = sharedTags.slice(0, 2).map(t => '#' + t).join(' ') + ' 태그가 같아요';
+    else if (similarity >= best - 0.05) why = '분위기가 가장 비슷한 곡이에요';
+    else if (similarity >= best * 0.5) why = '비슷한 분위기의 곡이에요';
+    else if (src.genres.length && !sameGenre) why = '다른 장르에서 골라 봤어요';
+    else why = '새로운 느낌으로 골라 봤어요';
+    return { why, sharedTags, sameGenre };
+  }
+
+  // Used before the model loads: whole words and two-letter pieces, so 청량한 and 청량 still match.
+  function wordVector(text) {
+    const v = new Float32Array(WORD_DIM);
+    for (const word of text.toLowerCase().split(/[^\p{L}\p{N}]+/u).filter(Boolean)) {
+      bump(v, word, 1);
+      for (let i = 0; i + 2 <= word.length; i++) bump(v, word.slice(i, i + 2), 0.5);
+    }
+    return unit(v);
+  }
+
+  function bump(v, piece, weight) {
+    const h = hash(piece);
+    v[h % WORD_DIM] += (h & 0x80000000 ? -1 : 1) * weight;
+  }
+
+  function readStats(row, names) {
+    const stats = {};
+    for (const name of names) {
+      const x = parseFloat(row[name]);
+      if (Number.isFinite(x)) stats[name] = name === 'tempo' ? clamp((x - 60) / 120, 0, 1) : clamp(x, 0, 1);
+    }
+    return stats;
+  }
+
+  function rowsOf(data) {
+    if (!data) return [];
+    if (Array.isArray(data)) return data;
+    if (typeof data === 'string') return parseCSV(data);
+    if (typeof data.getRows === 'function') return data.getRows().map(r => r.obj);   // a p5.Table
+    return [];
+  }
+
+  function parseCSV(text) {
+    const rows = [[]];
+    let cell = '', quoted = false;
+    text = text.replace(/^﻿/, '');
+    for (let i = 0; i < text.length; i++) {
+      const ch = text[i];
+      if (quoted) {
+        if (ch !== '"') cell += ch;
+        else if (text[i + 1] === '"') { cell += '"'; i++; }
+        else quoted = false;
+      } else if (ch === '"') quoted = true;
+      else if (ch === ',') { rows[rows.length - 1].push(cell); cell = ''; }
+      else if (ch === '\n') { rows[rows.length - 1].push(cell); cell = ''; rows.push([]); }
+      else if (ch !== '\r') cell += ch;
+    }
+    rows[rows.length - 1].push(cell);
+    const [head, ...body] = rows.filter(r => r.some(c => c.trim()));
+    return head ? body.map(r => Object.fromEntries(head.map((h, i) => [h.trim(), r[i] ?? '']))) : [];
+  }
+
+  function lowerKeys(row) {
+    const out = {};
+    for (const k in row) out[k.replace(/^﻿/, '').trim().toLowerCase()] = row[k];   // Excel adds
+    return out;
+  }
+
+  function listOf(x) {
+    if (Array.isArray(x)) return unique(x.map(clean).filter(Boolean));
+    return unique(clean(x).split(/[#,]/).map(t => t.trim()).filter(Boolean));
+  }
+
+  function clean(x) { return x == null ? '' : String(x).trim(); }
+  function squash(x) { return clean(x).toLowerCase().replace(/[^\p{L}\p{N}]/gu, ''); }
+  function unique(list) { return [...new Set(list)]; }
+  function dedupe(list, keyOf) {
+    const seen = new Set();
+    return list.filter(x => !seen.has(keyOf(x)) && seen.add(keyOf(x)));
+  }
+  function clamp(x, lo, hi) { return Math.min(hi, Math.max(lo, x)); }
+  function setOf(x) { return new Set(x == null ? [] : Array.isArray(x) ? x : [x]); }
+
+  function dot(a, b) {
+    if (!a || !b || a.length !== b.length) return 0;
+    let t = 0;
+    for (let i = 0; i < a.length; i++) t += a[i] * b[i];
+    return t;
+  }
+
+  function average(vectors) {
+    const mean = new Float32Array(vectors[0] ? vectors[0].length : 0);
+    for (const v of vectors) for (let j = 0; j < mean.length; j++) mean[j] += v[j] / vectors.length;
+    return mean;
+  }
+
+  function unit(v) {
+    const n = Math.sqrt(dot(v, v)) || 1;
+    for (let i = 0; i < v.length; i++) v[i] /= n;
+    return v;
+  }
+
+  function hash(str) {   // FNV-1a
+    let h = 0x811c9dc5;
+    for (let i = 0; i < str.length; i++) { h ^= str.charCodeAt(i); h = Math.imul(h, 0x01000193); }
+    return h >>> 0;
+  }
+
+  function textKey(t) { return hash(t).toString(36) + ':' + t.length; }
+
+  function rand(seed) {   // the same seed gives the same numbers, so the map looks the same each time
+    let a = hash(seed);
+    return () => {
+      a = (a + 0x6d2b79f5) >>> 0;
+      let t = a;
+      t = Math.imul(t ^ (t >>> 15), t | 1);
+      t ^= t + Math.imul(t ^ (t >>> 7), t | 61);
+      return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+    };
+  }
+
+  function encode(v) {
+    let s = '';
+    for (const b of new Uint8Array(v.buffer, v.byteOffset, v.byteLength)) s += String.fromCharCode(b);
+    return btoa(s);
+  }
+
+  function decode(s) {
+    return new Float32Array(Uint8Array.from(atob(s), c => c.charCodeAt(0)).buffer);
+  }
+
+  window.MusicEngine = MusicEngine;
+})();
