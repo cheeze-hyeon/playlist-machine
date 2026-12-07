@@ -1,15 +1,18 @@
-"""Fill in data/songs.csv.
+"""Fill in a song list (data/songs.csv or data/catalog.csv).
 
-1. iTunes (no key): iTunes id, cover art and a 30-second preview for each song.
-2. OpenAI (cheap model): genre, tags, description, energy and valence where they are empty,
-   and a check that the iTunes match is the same song (Korean vs English titles).
+1. OpenAI, a cheap model: genre, tags, description, energy and valence where they are empty.
+   About 150 songs go in one request and come back as one short XML line each, several requests
+   at a time. Progress is saved after every request, so a stopped run picks up where it left off.
+   Songs the model does not know are dropped from the list (they would be guesses).
+2. iTunes, free: cover, 30-second preview and iTunes id. iTunes allows about 20 searches a minute,
+   so each run looks up at most --itunes songs (the machine looks up the rest when it shows them).
 
-    python3 tools/label_songs.py              fill what is missing
-    python3 tools/label_songs.py --no-ai      iTunes only
-    python3 tools/label_songs.py --dry-run    show the changes, write nothing
+    python3 tools/label_songs.py                         data/songs.csv
+    python3 tools/label_songs.py --csv data/catalog.csv --itunes 0
+    python3 tools/label_songs.py --dry-run               show, write nothing
 
-The OpenAI key comes from OPENAI_API_KEY, or a line OPENAI_API_KEY=... in .env (repo root,
-ignored by git) or in ../secrets.env next to the repo. Only Python's standard library is used.
+The OpenAI key comes from OPENAI_API_KEY, or from .env (repo root, ignored by git) or ../secrets.env.
+Only Python's standard library is used.
 """
 
 import argparse
@@ -19,30 +22,32 @@ import os
 import re
 import sys
 import time
+import urllib.error
 import urllib.parse
 import urllib.request
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
-CSV_PATH = ROOT / 'data' / 'songs.csv'
-COLUMNS = ['title', 'artist', 'genre', 'tags', 'description', 'energy', 'valence',
-           'youtube', 'cover', 'preview', 'itunes', 'itunes_name', 'by']
+COLUMNS = ['title', 'artist', 'genre', 'tags', 'description', 'energy', 'valence', 'year',
+           'youtube', 'cover', 'preview', 'itunes', 'itunes_name', 'alt_name', 'by']
 GENRES = ['댄스/POP', '발라드', '힙합/R&B', '밴드/록', '인디/포크']
-NOT_ORIGINAL = re.compile(r'karaoke|instrumental|inst\.|\bmr\b|remix|live|ver\.|piano|lullab|music box|8-bit', re.I)
 LABELLED = ['genre', 'tags', 'description', 'energy', 'valence']
+NOT_ORIGINAL = re.compile(r'karaoke|instrumental|inst\.|\bmr\b|remix|live|ver\.|piano|lullab|music box|8-bit', re.I)
 
-PROMPT = """너는 한국 대중음악을 잘 아는 음악 큐레이터야. 아래 노래마다 JSON으로 답해 줘.
-형식: {"songs": [{"i": 번호, "known": true/false, "same_song": true/false/null,
-  "genre": "...", "tags": "#태그 #태그 #태그", "description": "...", "energy": 0.0, "valence": 0.0}]}
-- known: 이 노래를 확실히 알면 true. 모르면 false로 하고 나머지는 빈 값으로 둬. 지어내지 마.
-- same_song: itunes 항목이 같은 노래(같은 가수의 원곡)이면 true, 다르면 false, itunes 항목이 없으면 null.
-  영어 제목과 한국어 제목이 달라도 같은 노래일 수 있어 (밤편지 = Through the Night, 아이유 = IU).
-- genre: 다음 중 하나: 댄스/POP, 발라드, 힙합/R&B, 밴드/록, 인디/포크
-- tags: 분위기나 어울리는 상황 3개 (#청량 #여름 #드라이브 처럼)
-- description: 노래의 분위기, 소리, 어울리는 순간을 한두 문장으로. 가사는 인용하지 마.
-- energy: 0(잔잔함)~1(강렬함), valence: 0(슬픔)~1(밝음)
+PROMPT = """한국 노래 목록이야. 각 줄은 번호|제목|가수|연도.
+노래마다 아래 형식의 XML 한 줄로만 답해. 다른 말은 쓰지 마.
+<s i="번호" k="1"><g>장르</g><t>태그,태그,태그</t><d>설명</d><e>0.5</e><v>0.5</v></s>
+- k: 이 노래를 알면 1. 잘 모르면 0으로 하고 나머지는 비워 둬. 지어내지 마.
+- g: 댄스/POP, 발라드, 힙합/R&B, 밴드/록, 인디/포크 중 하나
+- t: 분위기나 어울리는 상황 3개, # 없이
+- d: 노래의 분위기, 소리, 어울리는 순간을 한 문장으로 (40자 안팎). 가사는 인용하지 마.
+- e: 에너지 0(잔잔)~1(강렬), v: 밝기 0(슬픔)~1(밝음), 소수 한 자리
 노래:
 """
+LINE = re.compile(r'<s\s+i="(\d+)"\s+k="([01])"\s*>(.*?)</s>', re.S)
+FIELD = {c: re.compile(rf'<{t}>(.*?)</{t}>', re.S) for c, t in
+         (('genre', 'g'), ('tags', 't'), ('description', 'd'), ('energy', 'e'), ('valence', 'v'))}
 
 
 def load_key():
@@ -63,6 +68,49 @@ def load_key():
     return None
 
 
+def ask(key, model, rows):
+    """One request for a batch of rows. Returns {row index: answer fields} and token counts."""
+    listing = '\n'.join(f"{i}|{r['title']}|{r['artist']}|{r.get('year', '')}" for i, r in enumerate(rows))
+    body = {'model': model, 'messages': [{'role': 'user', 'content': PROMPT + listing}]}
+    if model.startswith('gpt-5'):
+        body['reasoning_effort'] = 'none' if re.match(r'gpt-5\.[1-9]', model) else 'minimal'
+    request = urllib.request.Request(
+        'https://api.openai.com/v1/chat/completions', data=json.dumps(body).encode(),
+        headers={'Authorization': f'Bearer {key}', 'Content-Type': 'application/json'})
+    for attempt in range(5):
+        try:
+            with urllib.request.urlopen(request, timeout=600) as response:
+                data = json.load(response)
+            break
+        except urllib.error.HTTPError as err:
+            if err.code not in (429, 500, 502, 503) or attempt == 4:
+                raise RuntimeError(f'{err.code} {err.read()[:300]}')
+            time.sleep(10 * (attempt + 1))
+    text = data['choices'][0]['message']['content']
+    answers = {}
+    for i, known, inner in LINE.findall(text):
+        fields = {c: (m.group(1).strip() if (m := rx.search(inner)) else '') for c, rx in FIELD.items()}
+        answers[int(i)] = {'known': known == '1', **fields}
+    return answers, data.get('usage', {})
+
+
+def apply(row, a, overwrite):
+    for c in LABELLED:
+        value = a.get(c, '').strip()
+        if not value or (row[c] and not overwrite):
+            continue
+        if c == 'genre' and value not in GENRES:
+            continue
+        if c in ('energy', 'valence'):
+            try:
+                value = str(round(min(1, max(0, float(value))), 2))
+            except ValueError:
+                continue
+        if c == 'tags':
+            value = ' '.join('#' + t.strip().lstrip('#') for t in re.split(r'[,#]', value) if t.strip())
+        row[c] = value
+
+
 def itunes_search(term):
     query = urllib.parse.urlencode({'term': term, 'media': 'music', 'entity': 'song', 'limit': 10, 'country': 'US'})
     request = urllib.request.Request('https://itunes.apple.com/search?' + query,
@@ -71,59 +119,42 @@ def itunes_search(term):
         return json.load(response).get('results', [])
 
 
-def itunes_lookup(ids):
-    """The iTunes tracks for a list of ids, in one request."""
-    query = urllib.parse.urlencode({'id': ','.join(ids), 'country': 'US'})
-    request = urllib.request.Request('https://itunes.apple.com/lookup?' + query,
-                                     headers={'User-Agent': 'playlist-machine/1.0'})
-    with urllib.request.urlopen(request, timeout=20) as response:
-        return {str(r['trackId']): r for r in json.load(response).get('results', []) if r.get('trackId')}
-
-
 def itunes_match(row):
-    """First result that looks like the original recording. iTunes allows about 20 searches a minute."""
+    """First result that looks like the original recording, preferring the same artist name."""
     squash = lambda s: re.sub(r'[^\w]', '', s or '').lower()
+    names = {squash(n) for n in [row['artist'], row.get('alt_name', '').split(' · ')[-1]] if n}
     for term in (f"{row['title']} {row['artist']}", row['title']):
         time.sleep(3)
         found = [r for r in itunes_search(term.strip())
                  if not NOT_ORIGINAL.search(f"{r.get('trackName', '')} {r.get('primaryGenreName', '')}")
                  or NOT_ORIGINAL.search(row['title'])]
-        same_artist = [r for r in found if squash(r.get('artistName')) == squash(row['artist'])]
+        same_artist = [r for r in found if squash(r.get('artistName')) in names]
         if same_artist or found:
             return (same_artist or found)[0]
     return None
 
 
-def ask_openai(key, model, rows):
-    listing = '\n'.join(json.dumps({
-        'i': i, 'title': r['title'], 'artist': r['artist'],
-        'itunes': f"{r['_match']['trackName']} · {r['_match']['artistName']} ({r['_match'].get('collectionName', '')})"
-                  if r.get('_match') else None,
-    }, ensure_ascii=False) for i, r in enumerate(rows))
-    body = {
-        'model': model,
-        'messages': [{'role': 'user', 'content': PROMPT + listing}],
-        'response_format': {'type': 'json_object'},
-    }
-    request = urllib.request.Request(
-        'https://api.openai.com/v1/chat/completions', data=json.dumps(body).encode(),
-        headers={'Authorization': f'Bearer {key}', 'Content-Type': 'application/json'})
-    with urllib.request.urlopen(request, timeout=180) as response:
-        data = json.load(response)
-    answer = json.loads(data['choices'][0]['message']['content'])
-    return answer.get('songs', []), data.get('usage', {})
+def write(path, rows, extra):
+    tmp = path.with_suffix('.tmp')
+    with open(tmp, 'w', encoding='utf-8', newline='') as f:
+        writer = csv.writer(f)
+        writer.writerow(COLUMNS + extra)
+        for r in rows:
+            writer.writerow([r.get(c, '') for c in COLUMNS + extra])
+    tmp.replace(path)
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    parser.add_argument('--csv', type=Path, default=CSV_PATH)
-    # 2026-12: gpt-5.4-mini caught wrong iTunes matches that gpt-5.4-nano missed; ~100 songs cost cents.
+    parser.add_argument('--csv', type=Path, default=ROOT / 'data' / 'songs.csv')
+    # 2026-12 prices per 1M tokens, in/out: gpt-5.4-nano $0.20/$1.25, gpt-5.4-mini $0.75/$4.50
     parser.add_argument('--model', default='gpt-5.4-mini')
-    parser.add_argument('--no-ai', action='store_true', help='only fill iTunes columns')
+    parser.add_argument('--batch', type=int, default=150, help='songs per request')
+    parser.add_argument('--workers', type=int, default=6, help='requests at the same time')
+    parser.add_argument('--itunes', type=int, default=200, help='most iTunes lookups this run')
+    parser.add_argument('--no-ai', action='store_true')
     parser.add_argument('--overwrite', action='store_true', help='replace labels that are already there')
-    parser.add_argument('--check-itunes', action='store_true', help='have the AI check iTunes matches made earlier')
     parser.add_argument('--dry-run', action='store_true', help='print, do not write')
-    parser.add_argument('--batch', type=int, default=20)
     args = parser.parse_args()
 
     with open(args.csv, encoding='utf-8-sig', newline='') as f:
@@ -134,81 +165,63 @@ def main():
         for c in COLUMNS:
             r.setdefault(c, '')
 
-    # 1. iTunes
-    todo = [r for r in rows if not r['itunes']]
-    print(f'iTunes: looking up {len(todo)} songs (about {len(todo) * 4} s)')
-    for n, r in enumerate(todo, 1):
-        try:
-            match = itunes_match(r)
-        except Exception as err:   # network trouble: leave this row for next time
-            print(f'  {n}/{len(todo)} {r["title"]}: {err}')
-            continue
-        if not match:
-            print(f'  {n}/{len(todo)} {r["title"]}: not found')
-            continue
-        r['_match'] = match
-        r['itunes'] = str(match['trackId'])
-        r['cover'] = r['cover'] or match.get('artworkUrl100', '').replace('100x100bb', '600x600bb')
-        r['preview'] = r['preview'] or match.get('previewUrl', '')
-        print(f'  {n}/{len(todo)} {r["title"]} · {r["artist"]}  ->  {match["trackName"]} · {match["artistName"]}')
-    if args.check_itunes:
-        earlier = [r for r in rows if r['itunes'] and not r.get('_match')]
-        for start in range(0, len(earlier), 100):
-            found = itunes_lookup([r['itunes'] for r in earlier[start:start + 100]])
-            for r in earlier[start:start + 100]:
-                r['_match'] = found.get(r['itunes'])
-    for r in rows:   # the iTunes title and artist, so the machine knows 'Through the Night · IU' is 밤편지
-        if r.get('_match'):
-            r['itunes_name'] = f"{r['_match']['trackName']} · {r['_match']['artistName']}"
-
-    # 2. OpenAI
     key = None if args.no_ai else load_key()
     if not args.no_ai and not key:
         print('No OpenAI key found: skipping labels. Put OPENAI_API_KEY=... in ../secrets.env')
     if key:
-        need = [r for r in rows if r.get('_match') or args.overwrite or any(not r[c] for c in LABELLED)]
-        tokens = {'prompt_tokens': 0, 'completion_tokens': 0}
-        print(f'OpenAI ({args.model}): {len(need)} songs')
-        for start in range(0, len(need), args.batch):
-            batch = need[start:start + args.batch]
-            answers, usage = ask_openai(key, args.model, batch)
-            for k in tokens:
-                tokens[k] += usage.get(k, 0)
-            for a in answers:
-                if not isinstance(a.get('i'), int) or not 0 <= a['i'] < len(batch):
+        need = [r for r in rows if args.overwrite or any(not r[c] for c in LABELLED)]
+        batches = [need[i:i + args.batch] for i in range(0, len(need), args.batch)]
+        print(f'OpenAI ({args.model}): {len(need)} songs in {len(batches)} requests')
+        tokens, dropped, started = {'prompt_tokens': 0, 'completion_tokens': 0}, [], time.time()
+        with ThreadPoolExecutor(args.workers) as pool:
+            jobs = {pool.submit(ask, key, args.model, b): b for b in batches}
+            for n, job in enumerate(as_completed(jobs), 1):
+                batch = jobs[job]
+                try:
+                    answers, usage = job.result()
+                except Exception as err:   # leave this batch for the next run
+                    print(f'  request failed: {err}')
                     continue
-                r = batch[a['i']]
-                if r.get('_match') and a.get('same_song') is False:
-                    print(f'  iTunes match rejected: {r["title"]} -> {r["_match"]["trackName"]}')
-                    r['itunes_name'] = ''
-                    for c in ('itunes', 'cover', 'preview'):
-                        if r[c] in (str(r['_match']['trackId']), r['_match'].get('previewUrl'),
-                                    r['_match'].get('artworkUrl100', '').replace('100x100bb', '600x600bb')):
-                            r[c] = ''
-                if not a.get('known') or not str(a.get('description') or '').strip():
-                    if any(not r[c] for c in LABELLED):
-                        print(f'  not known, left empty: {r["title"]}')
-                    continue
-                for c in LABELLED:
-                    value = a.get(c)
-                    if value in (None, '') or (r[c] and not args.overwrite):
-                        continue
-                    if c == 'genre' and value not in GENRES:
-                        continue
-                    r[c] = str(round(float(value), 2)) if c in ('energy', 'valence') else str(value).strip()
-            print(f'  {min(start + args.batch, len(need))}/{len(need)} done')
-        print(f'tokens: {tokens["prompt_tokens"]} in, {tokens["completion_tokens"]} out')
+                for k in tokens:
+                    tokens[k] += usage.get(k, 0)
+                for i, r in enumerate(batch):
+                    a = answers.get(i)
+                    if a and a['known']:
+                        apply(r, a, args.overwrite)
+                    elif a:   # the model does not know it
+                        dropped.append(r)
+                print(f'  {n}/{len(batches)} requests, {len(answers)}/{len(batch)} answered, '
+                      f'{int(time.time() - started)} s')
+                if not args.dry_run:
+                    write(args.csv, [r for r in rows if r not in dropped], extra)
+        rows = [r for r in rows if r not in dropped]
+        cost = {'gpt-5.4-nano': (0.20, 1.25), 'gpt-5.4-mini': (0.75, 4.50)}.get(args.model)
+        print(f'tokens: {tokens["prompt_tokens"]} in, {tokens["completion_tokens"]} out'
+              + (f', about ${(tokens["prompt_tokens"] * cost[0] + tokens["completion_tokens"] * cost[1]) / 1e6:.2f}' if cost else ''))
+        print(f'dropped {len(dropped)} songs the model did not know')
+
+    todo = [r for r in rows if not r['itunes']][:args.itunes]
+    if todo:
+        print(f'iTunes: looking up {len(todo)} songs (about {len(todo) * 4} s)')
+    for n, r in enumerate(todo, 1):
+        try:
+            match = itunes_match(r)
+        except Exception as err:   # network trouble: leave it for next time
+            print(f'  {n}/{len(todo)} {r["title"]}: {err}')
+            continue
+        if match:
+            r['itunes'] = str(match['trackId'])
+            r['itunes_name'] = f"{match['trackName']} · {match['artistName']}"
+            r['cover'] = r['cover'] or match.get('artworkUrl100', '').replace('100x100bb', '600x600bb')
+            r['preview'] = r['preview'] or match.get('previewUrl', '')
+            print(f'  {n}/{len(todo)} {r["title"]} · {r["artist"]}  ->  {r["itunes_name"]}')
 
     if args.dry_run:
-        for r in rows:
-            print({c: r[c] for c in COLUMNS})
+        for r in rows[:40]:
+            print({c: r[c] for c in COLUMNS if r[c]})
         return
-    with open(args.csv, 'w', encoding='utf-8', newline='') as f:
-        writer = csv.writer(f)
-        writer.writerow(COLUMNS + extra)
-        for r in rows:
-            writer.writerow([r[c] for c in COLUMNS + extra])
-    print(f'wrote {args.csv}')
+    write(args.csv, rows, extra)
+    print(f'wrote {len(rows)} songs to {args.csv}')
 
 
 if __name__ == '__main__':
