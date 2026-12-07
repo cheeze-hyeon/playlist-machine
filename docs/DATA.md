@@ -24,15 +24,19 @@ The 32 rows of songs.csv marked `by = sample` are placeholders. Replace them wit
 
 From Google Sheets: use the same column names in row 1, then File → Download → CSV, and save the file as `data/songs.csv`.
 
-## After changing a song list
+## The song data page
 
-1. Fill in labels, covers and previews:
-   ```
-   python3 tools/label_songs.py
-   ```
-   It fills any empty genre, tags, description, energy and valence with OpenAI's gpt-5.4-mini (about 150 songs per request, about 4 cents per 100 songs), then looks up covers and previews on iTunes (free, about 20 a minute). It never overwrites what is there (`--overwrite` does), drops songs the model does not know, and `--dry-run` shows the result without saving. The key goes in `secrets.env` next to the repo folder (`OPENAI_API_KEY=sk-...`), never inside the repo.
-2. Rebuild the map: open `tools/build-index.html` with Live Server, press Build, save the file as `data/index.json`. It takes about a minute and a half for 2,700 songs.
-3. Commit the CSV and index.json together.
+Everything below is done with buttons on `tools/index.html`: open the machine with Live Server and go to its address with `/tools/` at the end, in Chrome or Edge.
+
+1. **Choose data folder**: pick the repo's `data` folder once, and the page saves files straight into it. (Without it, files download and you move them into `data/`.)
+2. **Visitors**: *Add them to visitors.json* copies the visitors this computer's machine has kept into `data/visitors.json`. *Forget them on this computer* clears them (after asking).
+3. **Label songs with AI**: paste an OpenAI key and press *Label empty songs*. It fills any empty genre, tags, description, energy and valence in songs.csv and catalog.csv with gpt-5.4-mini (150 songs per request, about 4 cents per 100 songs), never overwrites what is there, and lists the songs the AI does not know so you can describe them yourself. The key stays in that browser (only if you tick *remember*) and is never saved in the repo.
+4. **Rebuild the map**: reads every song with the language model and saves `index.json` (about a minute and a half for 2,700 songs).
+5. Commit the changed files in `data/` (GitHub Desktop, VS Code, or github.com → Add file → Upload files).
+
+You don't have to rebuild the map for a few new songs: the machine reads new and changed songs itself when it starts, at about 20 ms a song. Covers and previews for songs without them are looked up on iTunes by the machine when a song is shown.
+
+Scripts, optional: `tools/label_songs.py` does the same labelling from the terminal and can fill covers and previews in bulk; `tools/make_catalog.py` made catalog.csv. Both need Python 3 and an OpenAI key in `secrets.env` next to the repo folder.
 
 The AI does not know every song well, especially smaller indie songs. Read the descriptions of the songs you care about and fix the wrong ones.
 

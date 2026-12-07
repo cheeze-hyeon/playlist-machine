@@ -38,7 +38,8 @@ data/songs.csv        the team's own songs
 data/catalog.csv      about 2,700 well-known Korean songs, labelled by AI
 data/index.json       every song read and placed on the map ahead of time
 data/visitors.json    visitors' songs saved from the exhibition computer
-tools/                scripts that make and label the song lists, and build index.json
+tools/index.html      the song data page: visitors, AI labels, rebuilding the map
+tools/*.py            scripts that made catalog.csv (not needed day to day)
 libraries/p5.min.js   p5.js 1.10
 ```
 
@@ -50,9 +51,8 @@ libraries/p5.min.js   p5.js 1.10
 4. `git pull` again, then `git push`.
 5. Never commit keys or passwords. Keep large audio and video out of git; songs play from their preview links.
 
-## Before and after the exhibition
+## On the day
 
-In the browser console on the exhibition computer:
+Nothing needs to be run. Open the machine with Live Server; visitors' songs are read and placed as they come in, and kept in that browser.
 
-- `music.download()` saves every visitor's song as `visitors.json`. Put it in `data/` and commit it, and every copy of the machine shows those visitors.
-- `music.reset()` forgets the visitors stored in that browser (`data/visitors.json` stays).
+At the end of the day, open the song data page (the machine's address with `/tools/` at the end) in the same browser and press **Add them to visitors.json**, then commit `data/visitors.json`. The same page labels new songs with AI and rebuilds the map, all with buttons; see [docs/DATA.md](docs/DATA.md).

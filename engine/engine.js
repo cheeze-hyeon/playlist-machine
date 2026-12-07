@@ -1017,5 +1017,14 @@
     return new Float32Array(Uint8Array.from(atob(s), c => c.charCodeAt(0)).buffer);
   }
 
+  // Helpers for tools/index.html (no engine needed)
+  MusicEngine.parseCSV = parseCSV;
+  MusicEngine.toCSV = (rows, columns) => [columns, ...rows.map(r => columns.map(c => r[c] ?? ''))]
+    .map(line => line.map(cell => (/[",\n\r]/.test(String(cell)) ? `"${String(cell).replace(/"/g, '""')}"` : cell)).join(','))
+    .join('\n') + '\n';
+  // The visitors this browser's machine has kept, and forgetting them.
+  MusicEngine.localVisitors = (storageKey = DEFAULTS.storageKey) => MusicEngine.prototype._load.call({ options: { storageKey } });
+  MusicEngine.clearLocalVisitors = (storageKey = DEFAULTS.storageKey) => localStorage.removeItem(storageKey + ':visitors');
+
   window.MusicEngine = MusicEngine;
 })();

@@ -22,7 +22,7 @@ Every song in `index.json` can be used at once. Visitors' sentences need the lan
 
 Every song becomes a vector (a list of 384 numbers) made from its description, visitors' comments and tags. A small multilingual language model running in the browser (multilingual-e5-small) does this, so a visitor's sentence is placed in 20–70 ms. Songs whose vectors point the same way are similar. Recommendations are the most similar songs. The map puts similar songs next to each other and, gently, gathers each genre in its own area. The engine makes no paid calls.
 
-Reading thousands of songs and laying out the map takes a minute and a half, so it is done ahead of time: `tools/build-index.html` saves the vectors, places and neighbours of every song as `data/index.json`. The machine reads only what is new (visitors, and songs added or changed since the index was built) and places those next to their closest songs. Rebuild the index after changing songs.csv or catalog.csv.
+Reading thousands of songs and laying out the map takes a minute and a half, so it is done ahead of time: a build step saves the vectors, places and neighbours of every song as `data/index.json` (the *Rebuild map* button on `tools/index.html`). The machine reads only what is new (visitors, and songs added or changed since the index was built) and places those next to their closest songs. Rebuild the index after changing songs.csv or catalog.csv.
 
 Without an index, the machine reads and lays out every song itself, which is fine for a few hundred songs.
 
@@ -125,7 +125,7 @@ Camera and mouse:
 
 | | |
 | --- | --- |
-| `music.download()` | saves all visitors and guestbook lines as `visitors.json`; commit it to `data/` (and rebuild the index) |
+| `music.download()` | saves all visitors and guestbook lines as `visitors.json` (the song data page does this with a button) |
 | `music.reset()` | forgets this browser's visitors (`data/visitors.json` stays) |
 
 ## Options
