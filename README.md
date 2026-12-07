@@ -25,6 +25,40 @@ The screens use the engine only through `music`, and its functions are listed in
 
 The screens in `screens/` are plain placeholders that already run the whole flow. Replace their drawing with the real design one screen at a time.
 
+## How the engine works
+
+**Input.** A song is read from its words: its `description` in songs.csv, the sentences visitors wrote about it, and its `tags`. (A song with no description or comments is read from its title and genre.) A visitor gives a title, a genre and a sentence or two; the sentence is what places their song. `energy` and `valence` in songs.csv are added as numbers when they are there.
+
+**Embedding.** The words go through multilingual-e5-small, a small multilingual sentence-embedding model (Xenova's 8-bit ONNX version, run in the browser by transformers.js 4.3.2, about 120 MB):
+
+1. the text gets the prefix `query: ` that e5 models expect;
+2. the model's token vectors are averaged (mean pooling) and scaled to length 1: 384 numbers;
+3. the average vector of all songs is subtracted and the result scaled to length 1 again. Without this, every pair of songs looks alike (cosine 0.7–0.9) and a few songs come out as the best match for everything;
+4. energy, valence, acoustic and tempo are appended, each mapped to −1…1 and weighted 0.175 (0 when missing), and the whole is scaled to length 1: 388 numbers, `song.vec`.
+
+The model was picked in a small hand test of Korean mood sentences: it put 9 of 17 expected songs in the top four, against 5 for paraphrase-multilingual-MiniLM. Adding tags to the text raised a larger test to 16 of 25.
+
+**Similarity.** Two songs are as similar as the cosine of their vectors (their dot product, as both have length 1): 1 is the same direction, 0 unrelated. A song is compared with every other song, which takes about 3 ms for 2,700.
+
+**Recommendations.** For a song, the engine takes its similarity *s* to every other song and turns it into a score
+
+    score = exp((s − s_best) / T),   T = 0.02 + 0.2 × serendipity
+
+then multiplies the score by 1 + 2 × serendipity when the two songs share no genre, and by 0.4 when they have the same artist. With serendipity 0 this is plain nearest-neighbour search: the closest songs by cosine. The default serendipity is 0.3.
+
+- `recommend()` returns the highest scores, best first.
+- `pick()` (오늘의 곡 뽑기) draws one song from the top 3 + 20 × serendipity (9 at the default), each with a chance in proportion to its score, and never the same song twice in one visit.
+- `search('비 오는 날 듣기 좋은 노래')` does the same for any sentence.
+- The reason shown with each song: the tags the two share; otherwise 분위기가 가장 비슷한 곡 when the similarity is within 0.05 of the best, 비슷한 분위기의 곡 when it is at least half the best, and 다른 장르에서 골라 봤어요 when they share no genre.
+
+**The map.** Places come from the same vectors. Each song is pulled toward its 6 most similar songs, pushed away from songs closer than 150 units, and pulled gently toward its genre's spot on a circle (`genrePull` 0.02; 0 places songs by similarity alone). 300 steps of this settle the map. Lines join each song to its 3 most similar songs. A visitor's new song lands at the weighted average of its 4 most similar songs, a quarter of the way toward its genre's spot, and settles there; the rest of the map does not move.
+
+**Done ahead of time.** Reading 2,700 songs and laying out the map takes about a minute and a half, so *Rebuild map* on `tools/index.html` saves it as `data/index.json`: each song's vector (one byte per number), place and most similar songs, and the average vector. The machine loads that in about a second and runs the model only on what is new: visitors' sentences, and songs added or changed since the map was built.
+
+**Output.** The screens get song objects (title, artist, tags, description, cover, preview…), recommendations with similarity, score and reason, and the map, drawn by `drawMap()`. All functions are in [docs/ENGINE.md](docs/ENGINE.md).
+
+**Without internet.** The model is downloaded the first time, and covers, previews and song suggestions come from iTunes, so the machine needs internet. If the model cannot load, the songs in index.json still work, but a visitor's sentence cannot be read, so their song lands at random and the draw is random too.
+
 ## Files
 
 ```
