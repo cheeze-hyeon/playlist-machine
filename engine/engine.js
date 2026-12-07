@@ -24,7 +24,8 @@
     model: 'Xenova/multilingual-e5-small',   // false: never download, use the word matcher
     stats: ['energy', 'valence', 'acoustic', 'tempo'],      // number columns used when present
     statsWeight: 0.35,     // how much those numbers count next to the words
-    genres: null,          // genre order around the map; default: in the order the data has them
+    genres: ['댄스/POP', '발라드', '힙합/R&B', '밴드/록', '인디/포크'],   // order around the map and of colors;
+                           // other genres in the data follow
     colors: ['#9b8cf2', '#5fbf8f', '#f28fb3', '#f2b84b', '#6fb2f2', '#c08cf2', '#f29a6f'],
     lines: 3,              // lines drawn from each song to its closest songs (0: none)
     genrePull: 0.02,       // how strongly songs gather around their genre's spot (0: by similarity only)
@@ -380,7 +381,7 @@
       return this.genres.includes(g) ? g : '';
     }
 
-    // A cover and 30-second preview for a song that has none yet (most of catalog.csv): looked up
+    // A cover and 30-second preview for a song that has none yet (most of songs.csv): looked up
     // on iTunes when the song is shown, and remembered in this browser. Resolves to the song.
     details(song, callback) {
       const s = this._song(song);
@@ -1025,6 +1026,15 @@
   // The visitors this browser's machine has kept, and forgetting them.
   MusicEngine.localVisitors = (storageKey = DEFAULTS.storageKey) => MusicEngine.prototype._load.call({ options: { storageKey } });
   MusicEngine.clearLocalVisitors = (storageKey = DEFAULTS.storageKey) => localStorage.removeItem(storageKey + ':visitors');
+  // How many of the songs data/index.json still fits: { songs, upToDate }. The rest are new or changed.
+  MusicEngine.checkIndex = (data, index, visitors = null) => {
+    const e = Object.create(MusicEngine.prototype);
+    e.options = { ...DEFAULTS, visitors, storageKey: 'index-check' };
+    e._rows = rowsOf(data);
+    e._build();
+    const built = new Map(((index && index.songs) || []).map(x => [x.id, x.h]));
+    return { songs: e.songs.length, upToDate: e.songs.filter(s => built.get(s.id) === textKey(songText(s))).length };
+  };
 
   window.MusicEngine = MusicEngine;
 })();

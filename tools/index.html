@@ -66,7 +66,7 @@
   <script src="../engine/engine.js"></script>
   <script>
     const $ = id => document.getElementById(id);
-    const LISTS = ['songs.csv', 'catalog.csv'];
+    const LISTS = ['songs.csv'];
     const LABELLED = ['genre', 'tags', 'description', 'energy', 'valence'];
     const GENRES = ['댄스/POP', '발라드', '힙합/R&B', '밴드/록', '인디/포크'];
     const KEY_STORE = 'playlist-machine:openai-key';
@@ -82,7 +82,7 @@
 `;
 
     let folder = null;                                        // the data folder, once chosen
-    const data = { lists: {}, visitors: { version: 1, entries: [], links: [] }, indexSongs: 0, indexTime: 0 };
+    const data = { lists: {}, visitors: { version: 1, entries: [], links: [] }, index: null };
 
     async function read(name) {
       if (folder) {
@@ -118,9 +118,7 @@
         data.lists[name] = { rows, columns, time };
       }
       try { data.visitors = JSON.parse((await read('visitors.json')).text); } catch (e) { /* none yet */ }
-      const index = await read('index.json');
-      try { data.indexSongs = JSON.parse(index.text).songs.length; } catch (e) { data.indexSongs = 0; }
-      data.indexTime = index.time;
+      try { data.index = JSON.parse((await read('index.json')).text); } catch (e) { data.index = null; }
       show();
     }
 
@@ -135,9 +133,12 @@
         const rows = data.lists[n].rows;
         return `${n}: ${rows.length} songs, ${rows.filter(r => LABELLED.some(c => !r[c])).length} with empty labels`;
       }).join(' · ');
-      const changed = Math.max(...LISTS.map(n => data.lists[n].time)) > data.indexTime;
-      $('map').textContent = !data.indexSongs ? 'There is no index.json yet.'
-        : `index.json has ${data.indexSongs} songs` + (changed ? '. A song list changed after it was built: rebuild it.' : ', up to date.');
+      const check = MusicEngine.checkIndex(LISTS.map(n => data.lists[n].rows), data.index, data.visitors);
+      const stale = check.songs - check.upToDate;
+      $('map').textContent = !data.index ? 'There is no index.json yet: rebuild the map.'
+        : !stale ? `The map is up to date (${check.songs} songs).`
+        : `${stale} of ${check.songs} songs are new or changed since the map was built. The machine reads them ` +
+          `itself when it starts (about ${Math.max(1, Math.round(stale * 0.02))} s); rebuild the map to make that instant.`;
     }
 
     $('pick').onclick = async () => {
@@ -277,8 +278,7 @@
         clearInterval(timer);
         const index = music.exportIndex();
         $('build-status').textContent = `${index.songs.length} songs: ` + await save('index.json', JSON.stringify(index));
-        data.indexSongs = index.songs.length;
-        data.indexTime = Date.now();
+        data.index = index;
         $('build').disabled = false;
         show();
       });
