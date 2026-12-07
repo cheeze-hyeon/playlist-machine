@@ -3,8 +3,7 @@
 // Each screen lives in screens/. They all use the engine through `music` (see docs/ENGINE.md).
 
 let music;              // the music engine: songs, recommendations, the map
-let songsTable;         // data/songs.csv: the team's songs
-let catalogTable;       // data/catalog.csv: a few thousand well-known songs
+let songsTable;         // data/songs.csv: every song
 let visitorsData;       // data/visitors.json: earlier visitors' songs
 let indexData;          // data/index.json: the songs read and placed ahead of time
 let state = 0;
@@ -14,14 +13,13 @@ let buttons = [];       // clickable areas drawn this frame (see addButton)
 
 function preload() {
   songsTable = loadTable('data/songs.csv', 'csv', 'header');
-  catalogTable = loadTable('data/catalog.csv', 'csv', 'header');
   visitorsData = loadJSON('data/visitors.json');
   indexData = loadJSON('data/index.json');
 }
 
 function setup() {
   createCanvas(windowWidth, windowHeight);
-  music = new MusicEngine([songsTable, catalogTable], { visitors: visitorsData, index: indexData });
+  music = new MusicEngine(songsTable, { visitors: visitorsData, index: indexData });
 }
 
 function draw() {
@@ -37,6 +35,15 @@ function draw() {
 function goTo(next) {
   state = next;
   showInputForm(state === 1);
+}
+
+// Back to the first screen for the next visitor.
+function startOver() {
+  stopListening();
+  music.newVisitor();
+  mySong = null;
+  todaysSong = null;
+  goTo(0);
 }
 
 // Screens call this while drawing. A click inside the box runs onClick.

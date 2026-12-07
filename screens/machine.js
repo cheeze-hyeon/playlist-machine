@@ -33,7 +33,8 @@ function drawMachine() {
   fill(60);
   textSize(14);
   text(music.ready ? '노래를 입력하세요 — 음악을 입력한 후 새로운 곡을 뽑으세요' : music.status, width / 2, y + h + 30);
-  addButton('노래 넣기', width / 2 - 80, y + h - 72, 160, 48, () => goTo(1));
+  addButton('노래 넣기', width / 2 - 170, y + h - 72, 160, 48, () => goTo(1));
+  addButton('지도 보기', width / 2 + 10, y + h - 72, 160, 48, openMap);
 }
 
 function drawInput() {

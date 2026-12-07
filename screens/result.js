@@ -17,7 +17,7 @@ function pickTodaysSong() {
   stopListening();
   todaysSong = music.pick(mySong);
   cover = null;
-  // most catalog songs get their cover and preview from iTunes only when shown
+  // most songs get their cover and preview from iTunes only when shown
   music.details(todaysSong.song, song => {
     if (song.cover) loadImage(song.cover, img => { if (todaysSong && todaysSong.song === song) cover = img; });
   });
@@ -65,11 +65,6 @@ function drawResult() {
   const bw = (w - 20) / 3, by = y + 250;
   addButton(player ? '■ 멈추기' : '헤드셋 청음하기', x, by, bw, 50, () => listen(s));
   addButton('다른 곡 다시 뽑기', x + bw + 10, by, bw, 50, pickTodaysSong);
-  addButton('처음으로', x + 2 * (bw + 10), by, bw, 50, () => {
-    stopListening();
-    music.newVisitor();
-    mySong = null;
-    todaysSong = null;
-    goTo(0);
-  });
+  addButton('처음으로', x + 2 * (bw + 10), by, bw, 50, startOver);
+  addButton('지도에서 보기', x, by + 62, w, 44, () => { stopListening(); openMap(); });
 }

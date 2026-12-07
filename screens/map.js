@@ -30,11 +30,20 @@ function drawFlying() {
   }
 }
 
+// 지도 보기: the map without putting a song in first (from #1), or with today's song (from #7).
+function openMap() {
+  openSong = null;
+  goTo(3);
+  if (todaysSong) music.focus(todaysSong.song, 2);
+  else music.fit();
+}
+
 function drawMapScreen() {
   background(36, 30, 60);
-  music.drawMap({ highlight: mySong, textColor: 230 });
+  music.drawMap({ highlight: [mySong, todaysSong && todaysSong.song].filter(Boolean), textColor: 230 });
   if (openSong) drawSongCard(openSong);
-  addButton('오늘의 곡 뽑으러 가기 ▶', width - 270, height - 76, 250, 52, () => goTo(4));
+  addButton('처음으로', 20, height - 76, 140, 52, startOver);
+  if (mySong) addButton('오늘의 곡 뽑으러 가기 ▶', width - 270, height - 76, 250, 52, () => goTo(4));
 }
 
 function drawSongCard(song) {
