@@ -6,7 +6,7 @@ A visitor puts in a song they love and a sentence about it. The song joins a map
 
 Open the folder in VS Code and start **Live Server** on `index.html` (right-click → Open with Live Server). Opening `index.html` directly does not work, because the browser then blocks `data/songs.csv`.
 
-The first start downloads a language model (about 120 MB, one to two minutes). After that the browser keeps it, and the page is ready in under a second. On the exhibition computer, open the page once beforehand in the same browser.
+The machine knows about 2,700 Korean songs and is ready about a second after it opens. The language model that reads visitors' sentences is downloaded the first time (about 120 MB); after that the browser keeps it. On the exhibition computer, open the page once beforehand in the same browser.
 
 The demo costs nothing to run: the model runs in the browser, and song search (iTunes) needs no key.
 
@@ -19,7 +19,7 @@ Each person owns different files, so pulls rarely clash.
 | Engine: songs, search, recommendations, the map | `engine/engine.js` |
 | Screen flow (states 0–5 from the storyboard) | `sketch.js` |
 | Screens | `screens/*.js`, `style.css`, `assets/` |
-| Song data | `data/songs.csv`, `tools/label_songs.py` |
+| Song data | `data/songs.csv`, `data/catalog.csv`, `tools/` |
 
 The screens use the engine only through `music`, and its functions are listed in [docs/ENGINE.md](docs/ENGINE.md). If you need something the engine does not do, ask its owner rather than editing `engine.js`. The song columns are in [docs/DATA.md](docs/DATA.md).
 
@@ -34,9 +34,11 @@ screens/machine.js    #1 machine, #2 input panel with song suggestions
 screens/map.js        #3 flying to the map, #4 map, #5 song details
 screens/result.js     #6 ready to draw, #7 today's song
 engine/engine.js      the music engine
-data/songs.csv        the songs (the team's list)
+data/songs.csv        the team's own songs
+data/catalog.csv      about 2,700 well-known Korean songs, labelled by AI
+data/index.json       every song read and placed on the map ahead of time
 data/visitors.json    visitors' songs saved from the exhibition computer
-tools/label_songs.py  fills covers, previews and labels in songs.csv
+tools/                scripts that make and label the song lists, and build index.json
 libraries/p5.min.js   p5.js 1.10
 ```
 

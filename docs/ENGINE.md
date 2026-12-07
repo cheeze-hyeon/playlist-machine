@@ -5,20 +5,26 @@
 ```js
 function preload() {
   songsTable = loadTable('data/songs.csv', 'csv', 'header');
+  catalogTable = loadTable('data/catalog.csv', 'csv', 'header');
   visitorsData = loadJSON('data/visitors.json');
+  indexData = loadJSON('data/index.json');
 }
 
 function setup() {
   createCanvas(windowWidth, windowHeight);
-  music = new MusicEngine(songsTable, { visitors: visitorsData });
+  music = new MusicEngine([songsTable, catalogTable], { visitors: visitorsData, index: indexData });
 }
 ```
 
-Songs can be used at once. Matching gets much better once the language model has loaded: `music.ready` turns `true`, and `music.status` says what is happening (`loading language model 40%`, `ready`). `music.onReady(callback)` runs `callback` when it is ready.
+Every song in `index.json` can be used at once. Visitors' sentences need the language model: `music.ready` turns `true` when it has loaded, and `music.status` says what is happening (`loading language model 40%`, `ready`). `music.onReady(callback)` runs `callback` when it is ready.
 
 ## How it works
 
-Every song becomes a vector (a list of 384 numbers) made from its description, visitors' comments and tags. A small multilingual language model running in the browser (multilingual-e5-small) does this, so a visitor's sentence is placed in 20–40 ms. Songs whose vectors point the same way are similar. Recommendations are the most similar songs. The map puts similar songs next to each other and, gently, gathers each genre in its own area. The engine makes no paid calls. Without internet on the first start, a simple word matcher stands in for the model.
+Every song becomes a vector (a list of 384 numbers) made from its description, visitors' comments and tags. A small multilingual language model running in the browser (multilingual-e5-small) does this, so a visitor's sentence is placed in 20–70 ms. Songs whose vectors point the same way are similar. Recommendations are the most similar songs. The map puts similar songs next to each other and, gently, gathers each genre in its own area. The engine makes no paid calls.
+
+Reading thousands of songs and laying out the map takes a minute and a half, so it is done ahead of time: `tools/build-index.html` saves the vectors, places and neighbours of every song as `data/index.json`. The machine reads only what is new (visitors, and songs added or changed since the index was built) and places those next to their closest songs. Rebuild the index after changing songs.csv or catalog.csv.
+
+Without an index, the machine reads and lays out every song itself, which is fine for a few hundred songs.
 
 ## A song
 
@@ -31,8 +37,9 @@ Every song becomes a vector (a list of 384 numbers) made from its description, v
 | `description` | from songs.csv |
 | `comments` | visitors' sentences: `[{ text, by, time }]` |
 | `stats` | `{ energy, valence }`, 0 to 1, when songs.csv has them |
-| `cover` | album cover image URL (`loadImage(song.cover)`) |
-| `preview` | 30-second preview audio URL (`new Audio(song.preview).play()`) |
+| `cover` | album cover image URL (`loadImage(song.cover)`); see `details()` |
+| `preview` | 30-second preview audio URL (`new Audio(song.preview).play()`); see `details()` |
+| `year`, `alt_name` | release year; other title, e.g. `Through the Night · IU` |
 | `youtube`, `by` | from songs.csv |
 | `visitor` | `true` if a visitor added it |
 | `x`, `y` | place on the map. Use `music.screenPos(song)` for the screen. |
@@ -72,7 +79,8 @@ If the song is already in the machine, the comment joins that song, so there are
 | `music.getSong(id)` | one song by id |
 | `music.findSong(title, artist)` | one song; ignores spaces and case; artist optional |
 | `music.getSongs({ genre, tag, visitor })` | a filtered list |
-| `music.randomSongs(n, filter)` | `n` random songs, e.g. for the machine window |
+| `music.randomSongs(n, filter)` | `n` random songs, e.g. for the machine window (`{ withCover: true }`) |
+| `music.details(song, callback)` | most catalog songs have no cover or preview yet; this looks them up on iTunes when a song is shown (about 0.3 s) and remembers them |
 | `music.genres` | genre names, in map order |
 | `music.links` | guestbook lines `[{ from, to, time }]` (song ids) |
 
@@ -117,13 +125,14 @@ Camera and mouse:
 
 | | |
 | --- | --- |
-| `music.download()` | saves all visitors and guestbook lines as `visitors.json`; commit it to `data/` |
+| `music.download()` | saves all visitors and guestbook lines as `visitors.json`; commit it to `data/` (and rebuild the index) |
 | `music.reset()` | forgets this browser's visitors (`data/visitors.json` stays) |
 
 ## Options
 
 ```js
 new MusicEngine(data, {
+  index: null,         // data/index.json
   visitors: null,      // earlier visitors (data/visitors.json)
   genrePull: 0.02,     // 0: place songs by similarity only, no genre areas
   lines: 3,            // lines from each song to its closest songs (0: none)
@@ -136,4 +145,4 @@ new MusicEngine(data, {
 });
 ```
 
-`data` can be a p5.Table, CSV text, or a list of row objects.
+`data` can be a p5.Table, CSV text, a list of row objects, or a list of those (earlier ones win when a song is in both).
