@@ -42,6 +42,7 @@
     storageKey: 'playlist-machine',
   };
   const SPRINGS = 6;       // on the map, each song is pulled toward this many similar songs
+  const REACH = 150;       // songs further apart than this do not push each other
   const WORD_DIM = 512;
 
   class MusicEngine {
@@ -84,20 +85,29 @@
       this._findGenres();
     }
 
+    // With data/index.json (made by tools/build-index.html) the songs, their places and neighbours
+    // are there at once and the model only reads what is new (visitors). Without it, every song is
+    // read and the map laid out here, which is fine for a few hundred songs.
     async _start() {
-      this._attach(this.songs, this.songs.map(s => wordVector(songText(s))), true);   // usable right away
-      this.layout();
-      if (this.options.model) {
-        await this._loadModel();
-        if (this._model) {
-          try {
-            this._attach(this.songs, await this._embed(this.songs.map(songText)), true);
-            this.layout();
-          } catch (err) {
-            console.warn('MusicEngine: the language model failed, using simple word matching.', err);
-            this._model = null;
-          }
+      const indexed = this._useIndex(this.options.index);
+      if (!indexed) {   // the word matcher first, so the map shows at once
+        this._setVectors(this.songs, this.songs.map(s => wordVector(songText(s))), true);
+        this.layout();
+      }
+      if (this.options.model) await this._loadModel();
+      const todo = indexed ? this.songs.filter(s => !s.indexed) : this.songs;
+      if (this._model && todo.length) {
+        try {
+          this._setVectors(todo, await this._embed(todo.map(songText)), !indexed);
+          if (indexed) todo.forEach(s => this._meet(s, !s.placed));
+          else this.layout();
+        } catch (err) {
+          console.warn('MusicEngine: the language model failed, using simple word matching.', err);
+          this._model = null;
         }
+      }
+      for (const s of this.songs) {   // offline with an index: new songs wait at their genre's spot
+        if (!s.vec && !s.placed) Object.assign(s, this._anchor(s.genre));
       }
       this.ready = true;
       this.status = this._model ? 'ready' : 'ready (simple word matching)';
@@ -153,23 +163,76 @@
       return this._model ? this._embed(texts) : Promise.resolve(texts.map(wordVector));
     }
 
-    // song.vec = the text vector minus the average song, with the number columns added on, length 1.
+    // song.tvec = the text vector minus the average song, length 1.
     // recenter: work out the average again (when every song is read at once).
-    _attach(list, textVectors, recenter = false) {
+    _setVectors(list, textVectors, recenter = false) {
       if (!list.length) return;
       if (recenter) this._mean = average(textVectors);
-      const mean = this._mean && this._mean.length === textVectors[0].length ? this._mean : null;
-      const names = this.options.stats, w = this.options.statsWeight / Math.sqrt(names.length || 1);
       list.forEach((song, i) => {
-        const v = unit(Float32Array.from(textVectors[i], (x, j) => x - (mean ? mean[j] : 0)));
-        const out = new Float32Array(v.length + names.length);
-        out.set(v);
-        names.forEach((name, j) => {
-          const x = song.stats[name];
-          out[v.length + j] = x === undefined ? 0 : (x - 0.5) * 2 * w;
-        });
-        song.vec = unit(out);
+        song.tvec = this._centered(textVectors[i]);
+        this._finish(song);
       });
+    }
+
+    _centered(v) {
+      const mean = this._mean && this._mean.length === v.length ? this._mean : null;
+      return unit(Float32Array.from(v, (x, j) => x - (mean ? mean[j] : 0)));
+    }
+
+    // song.vec = song.tvec with the number columns added on, length 1
+    _finish(song) {
+      const v = song.tvec, names = this.options.stats, w = this.options.statsWeight / Math.sqrt(names.length || 1);
+      const out = new Float32Array(v.length + names.length);
+      out.set(v);
+      names.forEach((name, j) => {
+        const x = song.stats[name];
+        out[v.length + j] = x === undefined ? 0 : (x - 0.5) * 2 * w;
+      });
+      song.vec = unit(out);
+    }
+
+    // Vectors, places and neighbours from data/index.json, for songs whose words have not changed.
+    _useIndex(index) {
+      if (!index || !Array.isArray(index.songs) || index.model !== (this.options.model || 'words')) return false;
+      this._mean = decodeF32(index.mean);
+      this._scale = index.scale || 1;
+      const at = index.songs.map(e => this._byId.get(e.id) || null);
+      index.songs.forEach((e, i) => {
+        const s = at[i];
+        if (!s) return;
+        s.x = e.x;
+        s.y = e.y;
+        s.placed = true;
+        if (e.h !== textKey(songText(s))) return;   // its words changed since: read it again
+        s.tvec = unit(decodeQ8(e.v, e.s));
+        s.indexed = true;
+        this._finish(s);
+      });
+      index.songs.forEach((e, i) => {
+        const s = at[i];
+        if (s && s.indexed) {
+          s.near = e.n.map(j => at[j]).filter(o => o && o.indexed).map(o => ({ song: o, similarity: dot(s.vec, o.vec) }));
+        }
+      });
+      this._fitted = false;
+      return at.some(s => s && s.indexed);
+    }
+
+    // What tools/build-index.html saves as data/index.json.
+    exportIndex() {
+      const list = this.songs.filter(s => s.tvec), at = new Map(list.map((s, i) => [s, i]));
+      const round = x => Math.round(x * 10) / 10;
+      return {
+        version: 1, model: this.options.model || 'words', built: new Date().toISOString(),
+        scale: this._scale, mean: encode(this._mean),
+        songs: list.map(s => {
+          const q = quantize(s.tvec);
+          return {
+            id: s.id, h: textKey(songText(s)), x: round(s.x), y: round(s.y), s: q.scale, v: q.data,
+            n: s.near.map(n => at.get(n.song)).filter(i => i !== undefined),
+          };
+        }),
+      };
     }
 
     // ---------- adding music ----------
@@ -194,9 +257,8 @@
         this._local.entries.push(e);
         this._save();
         this._findGenres();
-        this._attach([song], await this._textVectors([songText(song)]));
-        this._findNear(this.songs);
-        if (!known) this._place(song);
+        this._setVectors([song], await this._textVectors([songText(song)]));
+        this._meet(song, !known);
         this.newVisitor();
         return song;
       });
@@ -214,16 +276,17 @@
         song = {
           id: squash(title) + '|' + squash(artist), title, artist, genre: '', genres: [], tags: [],
           description: '', comments: [], stats: readStats(row, this.options.stats),
-          youtube: '', cover: '', preview: '', itunes: '', itunes_name: '', by: clean(row.by), visitor,
+          youtube: '', cover: '', preview: '', itunes: '', itunes_name: '', alt_name: '', year: '', by: clean(row.by), visitor,
           x: 0, y: 0, vec: null, near: [],
         };
         const r = rand(song.id);
         song._phase = [r() * 6.28, r() * 6.28];
+        song._i = this.songs.length;
         this.songs.push(song);
         this._byId.set(song.id, song);
       }
       if (!song.artist && artist) song.artist = artist;
-      for (const k of ['description', 'youtube', 'cover', 'preview', 'itunes', 'itunes_name']) {
+      for (const k of ['description', 'youtube', 'cover', 'preview', 'itunes', 'itunes_name', 'alt_name', 'year']) {
         if (!song[k]) song[k] = clean(row[k]);
       }
       song.genres = unique([...song.genres, ...listOf(row.genre ?? row.genres)]);
@@ -253,13 +316,14 @@
       return same.length === 1 && (!a || !same[0].artist) ? same[0] : null;
     }
 
-    // filter: { genre, tag, visitor: true/false }
+    // filter: { genre, tag, visitor: true/false, withCover: true }
     getSongs(filter = {}) {
       const tag = clean(filter.tag).replace(/^#/, '');
       return this.songs.filter(s =>
         (!filter.genre || s.genres.includes(filter.genre)) &&
         (!tag || s.tags.includes(tag)) &&
-        (filter.visitor === undefined || s.visitor === filter.visitor));
+        (filter.visitor === undefined || s.visitor === filter.visitor) &&
+        (!filter.withCover || s.cover));
     }
 
     // Suggestions while someone types a title: songs already in the machine first, then songs found
@@ -277,16 +341,14 @@
         itunes: s.itunes, itunesGenre: '', song: s,
       });
       const local = this.songs
-        .filter(s => squash(s.title).includes(q) || squash(s.artist + s.title).includes(q))
+        .filter(s => [s.title, s.artist + s.title, s.alt_name, s.itunes_name].some(x => squash(x).includes(q)))
         .sort((a, b) => squash(b.title).startsWith(q) - squash(a.title).startsWith(q))
         .slice(0, count).map(fromSong);
       callback(local);
       if (!this.options.online) return;
       this._suggestTimer = setTimeout(async () => {
         try {
-          const url = 'https://itunes.apple.com/search?media=music&entity=song&limit=15' +
-            `&country=${this.options.country}&term=${encodeURIComponent(text)}`;
-          const data = await (await fetch(url)).json();
+          const data = await (await fetch(itunesUrl(text, this.options.country, 15))).json();
           if (ticket !== this._suggestTicket) return;   // they kept typing
           const list = [...local], seen = new Set(local.map(x => x.song.id));
           const results = (data.results || []).filter(r => !/karaoke|instrumental/i.test(r.primaryGenreName));
@@ -297,7 +359,7 @@
             seen.add(key);
             list.push(known ? fromSong(known) : {
               title: r.trackName, artist: r.artistName, genre: this._mapGenre(r.primaryGenreName),
-              cover: (r.artworkUrl100 || '').replace('100x100bb', '600x600bb'), preview: r.previewUrl || '',
+              cover: art(r.artworkUrl100), preview: r.previewUrl || '',
               itunes: String(r.trackId), itunesGenre: r.primaryGenreName || '', song: null,
             });
           }
@@ -306,15 +368,45 @@
       }, options.wait ?? 250);
     }
 
-    // A song in the machine by its iTunes id, or by its iTunes 'title · artist' (songs.csv column itunes_name)
+    // A song in the machine by its iTunes id, or by its other 'title · artist' (itunes_name, alt_name)
     _byItunes(id, name) {
       const n = squash(name);
-      return this.songs.find(s => (id && s.itunes === String(id)) || (n && squash(s.itunes_name) === n)) || null;
+      return this.songs.find(s => (id && s.itunes === String(id)) ||
+        (n && (squash(s.itunes_name) === n || squash(s.alt_name) === n))) || null;
     }
 
     _mapGenre(itunesGenre) {
       const g = this.options.genreMap[itunesGenre] || '';
       return this.genres.includes(g) ? g : '';
+    }
+
+    // A cover and 30-second preview for a song that has none yet (most of catalog.csv): looked up
+    // on iTunes when the song is shown, and remembered in this browser. Resolves to the song.
+    details(song, callback) {
+      const s = this._song(song);
+      const job = (async () => {
+        if (!s || (s.cover && s.preview)) return s;
+        const store = this.options.storageKey + ':details';
+        let cache = {};
+        try { cache = JSON.parse(localStorage.getItem(store)) || {}; } catch (e) { /* none yet */ }
+        if (!cache[s.id] && this.options.online) {
+          const [altTitle, altArtist] = (s.alt_name || '').split(' · ');
+          const term = altTitle ? `${altTitle} ${altArtist || ''}` : `${s.title} ${s.artist}`;
+          const data = await (await fetch(itunesUrl(term, this.options.country, 10))).json();
+          const names = [s.artist, altArtist].filter(Boolean).map(squash);
+          const found = (data.results || []).filter(r => !/karaoke|instrumental/i.test(r.primaryGenreName));
+          const r = found.find(x => names.includes(squash(x.artistName))) || found[0];
+          cache[s.id] = r ? {
+            cover: art(r.artworkUrl100), preview: r.previewUrl || '', itunes: String(r.trackId),
+            itunes_name: `${r.trackName} · ${r.artistName}`,
+          } : {};
+          try { localStorage.setItem(store, JSON.stringify(cache)); } catch (e) { /* storage full: fine */ }
+        }
+        for (const [k, v] of Object.entries(cache[s.id] || {})) if (!s[k]) s[k] = v;
+        return s;
+      })().catch(() => s);
+      if (callback) job.then(callback);
+      return job;
     }
 
     randomSongs(count, filter = {}) {
@@ -358,7 +450,8 @@
     async search(text, options = {}) {
       await this._whenReady;
       const probe = { id: '', title: '', artist: '', genre: '', genres: [], tags: [], stats: {} };
-      this._attach([probe], await this._textVectors([clean(text)]));
+      [probe.tvec] = (await this._textVectors([clean(text)])).map(v => this._centered(v));
+      this._finish(probe);
       return this._rank(probe, options);
     }
 
@@ -406,48 +499,84 @@
     // ---------- the map ----------
 
     layout() {
+      this._scale = Math.max(1, Math.sqrt(this.songs.length / 40));   // more songs, bigger map
       this._findNear(this.songs);
-      const spread = this.options.genrePull > 0 ? 160 : 500;
+      const spread = (this.options.genrePull > 0 ? 160 : 500) * this._scale;
       for (const s of this.songs) {
         const a = this._anchor(s.genre), r = rand(s.id);
         s.x = a.x + (r() - 0.5) * spread;
         s.y = a.y + (r() - 0.5) * spread;
+        s.placed = true;
       }
       const steps = 300;
-      for (let k = 0; k < steps; k++) this._relax(this.songs, 1 - k / steps);
+      for (let k = 0; k < steps; k++) {
+        if (k % 30 === 0) this.status = `laying out the map ${Math.round((100 * k) / steps)}%`;
+        this._relax(this.songs, 1 - k / steps);
+      }
       this._fitted = false;
     }
 
     _findNear(list) {
       for (const s of list) {
         const scored = [];
-        for (const o of this.songs) if (o !== s) scored.push({ song: o, similarity: dot(s.vec, o.vec) });
+        for (const o of this.songs) if (o !== s && o.vec) scored.push({ song: o, similarity: dot(s.vec, o.vec) });
         scored.sort((a, b) => b.similarity - a.similarity);
         s.near = scored.slice(0, SPRINGS);
       }
     }
 
+    // A song's closest songs, and it joins theirs when it is closer than their last. place: put it on the map.
+    _meet(song, place = false) {
+      const scored = [];
+      for (const o of this.songs) {
+        if (o === song || !o.vec) continue;
+        const similarity = dot(song.vec, o.vec);
+        scored.push({ song: o, similarity });
+        const near = o.near.filter(n => n.song !== song);
+        if (near.length < SPRINGS || similarity > near[near.length - 1].similarity) {
+          near.push({ song, similarity });
+          near.sort((a, b) => b.similarity - a.similarity);
+          near.length = Math.min(near.length, SPRINGS);
+        }
+        o.near = near;
+      }
+      scored.sort((a, b) => b.similarity - a.similarity);
+      song.near = scored.slice(0, SPRINGS);
+      if (place) this._place(song);
+    }
+
     _anchor(genre) {
       const k = this.genres.indexOf(genre), n = this.genres.length;
       if (k < 0 || n < 2 || !(this.options.genrePull > 0)) return { x: 0, y: 0 };
-      const angle = -Math.PI / 2 + (2 * Math.PI * k) / n;
-      return { x: 300 * Math.cos(angle), y: 300 * Math.sin(angle) };
+      const angle = -Math.PI / 2 + (2 * Math.PI * k) / n, r = 300 * (this._scale || 1);
+      return { x: r * Math.cos(angle), y: r * Math.sin(angle) };
     }
 
     // One step of the map: songs push each other apart, similar songs and genres pull together.
+    // Only songs within REACH push, found through a grid, so thousands of songs stay quick.
     _relax(movers, heat) {
-      const maxStep = 1 + 25 * heat;
+      const maxStep = 1 + 25 * heat, grid = new Map(), cell = REACH;
+      for (const o of this.songs) {
+        const key = Math.floor(o.x / cell) * 65536 + Math.floor(o.y / cell);
+        if (!grid.has(key)) grid.set(key, []);
+        grid.get(key).push(o);
+      }
       for (const s of movers) {
         let fx = 0, fy = 0;
-        for (const o of this.songs) {
-          if (o === s) continue;
-          let dx = s.x - o.x, dy = s.y - o.y;
-          const d2 = dx * dx + dy * dy;
-          if (d2 > 90000) continue;
-          if (d2 < 0.01) { dx = Math.random() - 0.5; dy = Math.random() - 0.5; }
-          const d = Math.sqrt(Math.max(d2, 1)), push = 16000 / (d * d * d);
-          fx += dx * push;
-          fy += dy * push;
+        const cx = Math.floor(s.x / cell), cy = Math.floor(s.y / cell);
+        for (let gx = cx - 1; gx <= cx + 1; gx++) {
+          for (let gy = cy - 1; gy <= cy + 1; gy++) {
+            for (const o of grid.get(gx * 65536 + gy) || []) {
+              if (o === s) continue;
+              let dx = s.x - o.x, dy = s.y - o.y;
+              const d2 = dx * dx + dy * dy;
+              if (d2 > REACH * REACH) continue;
+              if (d2 < 0.01) { dx = Math.random() - 0.5; dy = Math.random() - 0.5; }
+              const d = Math.sqrt(Math.max(d2, 1)), push = 16000 / (d * d * d);
+              fx += dx * push;
+              fy += dy * push;
+            }
+          }
         }
         s.near.forEach((n, rank) => {
           const pull = 0.06 / (1 + 0.5 * rank);
@@ -479,12 +608,14 @@
       song.x = (1 - g) * x + g * a.x + (r() - 0.5) * 30;
       song.y = (1 - g) * y + g * a.y + (r() - 0.5) * 30;
       for (let k = 0; k < 60; k++) this._relax([song], 0.3 * (1 - k / 60));
+      song.placed = true;
     }
 
     // options: { target, area: {x, y, w, h}, highlight, hide, labels: 'auto' | true | false,
     //            lineColor, linkColor, highlightColor, textColor, nodeStroke }
+    // Lines and dots go straight to the canvas in a few paths, so thousands of songs draw quickly.
     drawMap(options = {}) {
-      const g = options.target || window;
+      const g = options.target || window, ctx = g.drawingContext;
       const area = options.area || { x: 0, y: 0, w: g.width, h: g.height };
       this._area = area;
       if (!this._fitted) this.fit(true);
@@ -494,10 +625,16 @@
       }
       const now = performance.now() / 1000;
       const hide = setOf(options.hide), glow = setOf(options.highlight);
-      const pos = new Map(this.songs.map(s => [s, this._screen(s, now)]));
-      const shown = this.songs.filter(s => !hide.has(s));
+      const pos = new Array(this.songs.length);
+      let onScreen = 0;
+      for (const s of this.songs) {
+        if (hide.has(s)) continue;
+        const p = this._screen(s, now);
+        p.in = p.x > area.x - 20 && p.x < area.x + area.w + 20 && p.y > area.y - 20 && p.y < area.y + area.h + 20;
+        onScreen += p.in;
+        pos[s._i] = p;
+      }
       const hover = this.songAt(options.mouseX ?? window.mouseX, options.mouseY ?? window.mouseY);
-      const ctx = g.drawingContext;
 
       g.push();
       ctx.save();
@@ -505,55 +642,83 @@
       ctx.rect(area.x, area.y, area.w, area.h);
       ctx.clip();
 
-      g.strokeWeight(1);
-      g.stroke(options.lineColor || 'rgba(130, 120, 180, 0.35)');
-      const drawn = new Set();
-      for (const s of shown) {
-        for (const n of s.near.slice(0, this.options.lines)) {
-          const pair = s.id < n.song.id ? s.id + '>' + n.song.id : n.song.id + '>' + s.id;
-          if (hide.has(n.song) || drawn.has(pair)) continue;
+      const drawn = new Set(), n = this.songs.length;
+      ctx.beginPath();
+      for (const s of this.songs) {
+        const a = pos[s._i];
+        if (!a) continue;
+        for (const near of s.near.slice(0, this.options.lines)) {
+          const b = pos[near.song._i], pair = Math.min(s._i, near.song._i) * n + Math.max(s._i, near.song._i);
+          if (!b || (!a.in && !b.in) || drawn.has(pair)) continue;
           drawn.add(pair);
-          const a = pos.get(s), b = pos.get(n.song);
-          g.line(a.x, a.y, b.x, b.y);
+          ctx.moveTo(a.x, a.y);
+          ctx.lineTo(b.x, b.y);
         }
       }
+      ctx.lineWidth = 1;
+      ctx.strokeStyle = css(g, options.lineColor || 'rgba(130, 120, 180, 0.35)');
+      ctx.stroke();
 
-      g.strokeWeight(2.5);
-      g.stroke(options.linkColor || 'rgba(242, 184, 75, 0.9)');
+      ctx.beginPath();
       for (const l of this.links) {
-        const from = this._byId.get(l.from), to = this._byId.get(l.to);
-        if (hide.has(from) || hide.has(to)) continue;
-        const a = pos.get(from), b = pos.get(to);
-        g.line(a.x, a.y, b.x, b.y);
+        const a = pos[this._byId.get(l.from)._i], b = pos[this._byId.get(l.to)._i];
+        if (!a || !b) continue;
+        ctx.moveTo(a.x, a.y);
+        ctx.lineTo(b.x, b.y);
       }
+      ctx.lineWidth = 2.5;
+      ctx.strokeStyle = css(g, options.linkColor || 'rgba(242, 184, 75, 0.9)');
+      ctx.stroke();
 
-      g.strokeWeight(2);
-      g.stroke(options.nodeStroke || 255);
-      for (const s of shown) {
-        const p = pos.get(s);
-        g.fill(this.genreColor(s.genre));
-        g.circle(p.x, p.y, this._radius(s) * 2);
+      const byColor = new Map();
+      for (const s of this.songs) {
+        const p = pos[s._i];
+        if (!p || !p.in) continue;
+        const c = this.genreColor(s.genre);
+        if (!byColor.has(c)) byColor.set(c, []);
+        byColor.get(c).push(s);
+      }
+      const edge = css(g, options.nodeStroke ?? 255);
+      for (const [color, list] of byColor) {
+        ctx.beginPath();
+        let width = 2;
+        for (const s of list) {
+          const p = pos[s._i], r = this._radius(s);
+          width = Math.min(2, r * 0.4);
+          ctx.moveTo(p.x + r, p.y);
+          ctx.arc(p.x, p.y, r, 0, Math.PI * 2);
+        }
+        ctx.fillStyle = color;
+        ctx.fill();
+        ctx.lineWidth = width;
+        ctx.strokeStyle = edge;
+        ctx.stroke();
       }
 
       g.noFill();
       g.stroke(options.highlightColor || '#f2b84b');
       g.strokeWeight(3);
       for (const s of glow) {
-        if (hide.has(s) || !pos.has(s)) continue;
-        const p = pos.get(s), pulse = 1 + 0.2 * Math.sin(now * 4);
-        g.circle(p.x, p.y, (this._radius(s) + 7) * 2 * pulse);
+        const p = s && pos[s._i];
+        if (!p) continue;
+        g.circle(p.x, p.y, (this._radius(s) + 7) * 2 * (1 + 0.2 * Math.sin(now * 4)));
       }
 
+      // names: highlighted and hovered songs always; the rest once few enough songs are on screen
       const labels = options.labels ?? 'auto';
+      const named = this.songs.filter(s => {
+        const p = pos[s._i];
+        if (!p || !p.in) return false;
+        if (glow.has(s) || s === hover) return true;
+        return labels === true || (labels === 'auto' && onScreen <= 120);
+      }).slice(0, 300);
       g.noStroke();
       g.fill(options.textColor ?? 60);
       g.textAlign('left', 'center');
       g.textSize(12);
-      for (const s of shown) {
-        const always = glow.has(s) || s === hover;
-        if (!always && (labels === false || (labels === 'auto' && this.view.zoom < 1.6))) continue;
-        const p = pos.get(s);
-        g.text(always && s.artist ? `${s.title} · ${s.artist}` : s.title, p.x + this._radius(s) + 5, p.y);
+      for (const s of named) {
+        const p = pos[s._i], full = (glow.has(s) || s === hover) && s.artist;
+        g.text(full ? `${s.title} · ${s.artist}` : s.title, p.x + this._radius(s) + 5, p.y);
       }
 
       ctx.restore();
@@ -618,7 +783,7 @@
     }
 
     _radius(s) {
-      return (6 + 1.5 * Math.min(s.comments.length, 4)) * clamp(Math.sqrt(this.view.zoom), 0.8, 1.6);
+      return (6 + 1.5 * Math.min(s.comments.length, 4)) * clamp(Math.sqrt(this.view.zoom), 0.35, 1.6);
     }
 
     _screen(s, now) {
@@ -667,7 +832,14 @@
       this.newVisitor();
       await this._whenReady;
       this._build();
-      this._attach(this.songs, await this._textVectors(this.songs.map(songText)), true);
+      this._fitted = false;
+      if (this._useIndex(this.options.index)) {
+        const todo = this.songs.filter(s => !s.indexed);
+        this._setVectors(todo, await this._textVectors(todo.map(songText)));
+        todo.forEach(s => this._meet(s, !s.placed));
+        return;
+      }
+      this._setVectors(this.songs, await this._textVectors(this.songs.map(songText)), true);
       this.layout();
     }
   }
@@ -718,9 +890,12 @@
     return stats;
   }
 
-  function rowsOf(data) {
+  function rowsOf(data) {   // a p5.Table, CSV text, a list of rows, or a list of those
     if (!data) return [];
-    if (Array.isArray(data)) return data;
+    if (Array.isArray(data)) {
+      const many = data.some(d => d && (typeof d === 'string' || Array.isArray(d) || typeof d.getRows === 'function'));
+      return many ? data.flatMap(rowsOf) : data;
+    }
     if (typeof data === 'string') return parseCSV(data);
     if (typeof data.getRows === 'function') return data.getRows().map(r => r.obj);   // a p5.Table
     return [];
@@ -767,6 +942,11 @@
   function clamp(x, lo, hi) { return Math.min(hi, Math.max(lo, x)); }
   function setOf(x) { return new Set(x == null ? [] : Array.isArray(x) ? x : [x]); }
 
+  function css(g, c) {   // a p5 color (number, list, string) as a canvas style
+    if (typeof c === 'string') return c;
+    return g.color(...[].concat(c)).toString();
+  }
+
   function dot(a, b) {
     if (!a || !b || a.length !== b.length) return 0;
     let t = 0;
@@ -810,6 +990,28 @@
     for (const b of new Uint8Array(v.buffer, v.byteOffset, v.byteLength)) s += String.fromCharCode(b);
     return btoa(s);
   }
+
+  function itunesUrl(term, country, limit) {
+    return `https://itunes.apple.com/search?media=music&entity=song&limit=${limit}&country=${country}` +
+      `&term=${encodeURIComponent(term)}`;
+  }
+
+  function art(url) { return (url || '').replace('100x100bb', '600x600bb'); }   // the 600-pixel cover
+
+  function quantize(v) {   // a unit vector as one byte per number, for data/index.json
+    let max = 0;
+    for (const x of v) max = Math.max(max, Math.abs(x));
+    const scale = max / 127 || 1, q = new Int8Array(v.length);
+    for (let i = 0; i < v.length; i++) q[i] = Math.round(v[i] / scale);
+    return { scale: +scale.toPrecision(6), data: encode(q) };
+  }
+
+  function decodeQ8(s, scale) {
+    const q = new Int8Array(Uint8Array.from(atob(s), c => c.charCodeAt(0)).buffer);
+    return Float32Array.from(q, x => x * scale);
+  }
+
+  function decodeF32(s) { return decode(s); }
 
   function decode(s) {
     return new Float32Array(Uint8Array.from(atob(s), c => c.charCodeAt(0)).buffer);
