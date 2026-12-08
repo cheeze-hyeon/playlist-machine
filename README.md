@@ -23,7 +23,7 @@ Each person owns different files, so pulls rarely clash.
 
 The screens use the engine only through `music`, and its functions are listed in [docs/ENGINE.md](docs/ENGINE.md). If you need something the engine does not do, ask its owner rather than editing `engine.js`. The song columns are in [docs/DATA.md](docs/DATA.md).
 
-The screens in `screens/` are plain placeholders that already run the whole flow. Replace their drawing with the real design one screen at a time.
+The screens follow the storyboard (#1–#7) in the designer's hand-drawn pastel style. The pictures are in `assets/ui/` (see its README); the shared look (colours, fonts, pill buttons, icons, the song card, the preview player) is in `screens/ui.js`, so a change there changes every screen.
 
 ## How the engine works
 
@@ -64,9 +64,11 @@ then multiplies the score by 1 + 2 × serendipity when the two songs share no ge
 ```
 index.html            loads everything
 sketch.js             which screen is showing; mouse and keys
+screens/ui.js         the shared look: pictures, colours, fonts (Jua, Gowun Dodum), buttons, song card, player
 screens/machine.js    #1 machine (노래 넣기, 지도 보기), #2 input panel with song suggestions
 screens/map.js        #3 flying to the map, #4 map, #5 song details
-screens/result.js     #6 ready to draw, #7 today's song
+screens/result.js     #6 ready to draw, #6-A the album drops out, #7 today's song
+assets/ui/            the hand-drawn pictures
 engine/engine.js      the music engine
 data/songs.csv        every song: about 2,700 well-known Korean songs plus the team's picks
 data/index.json       every song read and placed on the map ahead of time
