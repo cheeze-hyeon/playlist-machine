@@ -1,70 +1,140 @@
-// screens/result.js: #6 ready to draw (state 4) and #7 today's song (state 5).
-// Plain placeholders: replace the drawing with the real design.
+// screens/result.js: #6 ready to draw (state 4), #6-A the album drops out of the machine (state 6),
+// #7 today's song (state 5).
+
+const DROP_SECONDS = 2.5;
+let dropStart = 0;
+let dropSlot = 0;
 
 function drawReady() {
-  background(250, 236, 242);
-  fill(40);
+  drawDots();
+  const area = drawWindow(), u = U();
+  music.drawMap({ area, highlight: mySong, ...MAP_STYLE, labels: false });
+  push();
+  noStroke();
+  fill(255, 250, 241, 175);   // the map fades back
+  rect(area.x, area.y, area.w, area.h);
+  pop();
+  const bw = min(area.w * 0.86, 640 * u), bh = bw * art.speech_bubble.height / art.speech_bubble.width;
+  const bx = width / 2 - bw / 2, by = area.y + area.h * 0.14;
+  image(art.speech_bubble, bx, by, bw, bh);
+  push();
+  noStroke();
+  fill(INK);
+  textFont(TITLE_FONT);
+  textSize(bw * 0.058);
   textAlign(CENTER, CENTER);
-  textSize(24);
-  text('오늘의 곡을 뽑으시겠습니까?', width / 2, height / 2 - 70);
-  addButton('오늘의 곡 뽑기 ♫', width / 2 - 120, height / 2, 240, 56, pickTodaysSong);
+  text('오늘의 곡을 뽑으시겠습니까?', width / 2, by + bh * 0.42);
+  pop();
+  addButton('오늘의 곡 뽑기 ♫', width / 2 - 180 * u, by + bh + 36 * u, 360 * u, 84 * u, pickTodaysSong,
+    { color: TINT.green, size: 32 * u });
+  bottomButtons('← 지도로 돌아가기', () => goTo(3));
 }
-
-let player = null;   // the 30-second preview that is playing
-let cover = null;    // the album cover of today's song
 
 function pickTodaysSong() {
-  stopListening();
+  stopPreview();
   todaysSong = music.pick(mySong);
-  cover = null;
-  // most songs get their cover and preview from iTunes only when shown
-  music.details(todaysSong.song, song => {
-    if (song.cover) loadImage(song.cover, img => { if (todaysSong && todaysSong.song === song) cover = img; });
-  });
-  goTo(5);
+  if (!todaysSong) return;
+  coverOf(todaysSong.song);   // start fetching its cover and preview during the drop
+  dropStart = millis();
+  dropSlot = floor(random(9));
+  goTo(6);
 }
 
-function listen(song) {
-  if (player) return stopListening();
-  if (song.preview) {
-    player = new Audio(song.preview);
-    player.onended = stopListening;
-    player.play();
-  } else if (song.youtube) {
-    window.open(song.youtube);
+// #6-A: the album lights up in its slot (0-0.5 s), drops to the opening (0.5-1.2 s),
+// pops out (1.2-1.8 s) and grows into the card (1.8-2.5 s). A click skips it.
+function drawDispense() {
+  drawDots();
+  updateShelf();
+  const u = U(), t = (millis() - dropStart) / 1000, song = todaysSong.song;
+  const m = machineBox(0.9, width / 2);
+  image(art.cloud_1, m.x - m.w * 0.42, m.y + m.h * 0.15, m.w * 0.45, m.w * 0.28);
+  image(art.cloud_2, m.x + m.w * 0.98, m.y + m.h * 0.3, m.w * 0.42, m.w * 0.27);
+  image(art.vending_machine, m.x, m.y, m.w, m.h);
+  drawShelf(m, { [dropSlot]: t < 0.5 ? song : 'empty' });
+  addHitArea(0, 0, width, height, () => goTo(5));
+
+  const r = slotRect(m, dropSlot), s0 = min(r.w, r.h) * 0.86;
+  const [dx, dy, dw, dh] = machineLayout.dispense;
+  const slot = { x: r.x + r.w / 2, y: r.y + r.h / 2 };
+  const opening = { x: m.x + (dx + dw / 2) * m.k, y: m.y + (dy + dh / 2) * m.k };
+  if (t < 0.5) {   // the chosen album glows
+    push();
+    noFill();
+    stroke('#e97aa0');
+    strokeWeight(5 * u);
+    drawingContext.globalAlpha = 0.5 + 0.5 * sin(t * 25);
+    rect(r.x - 4 * u, r.y - 4 * u, r.w + 8 * u, r.h + 8 * u, 10 * u);
+    pop();
+    return;
   }
-}
-
-function stopListening() {
-  if (player) player.pause();
-  player = null;
+  let x, y, s, angle = 0, fade = 0;
+  if (t < 1.2) {
+    const k = sq((t - 0.5) / 0.7);   // falls faster and faster
+    x = lerp(slot.x, opening.x, k);
+    y = lerp(slot.y, opening.y, k);
+    s = lerp(s0, s0 * 0.8, k);
+    angle = 0.25 * sin(k * PI);
+  } else if (t < 1.8) {
+    const k = 1 - sq(1 - (t - 1.2) / 0.6);   // rises out, slowing down
+    x = opening.x;
+    y = opening.y - k * s0 * 0.7;
+    s = lerp(s0 * 0.8, s0 * 1.2, k);
+    angle = -0.08 * k;
+  } else {
+    const k = constrain((t - 1.8) / (DROP_SECONDS - 1.8), 0, 1), e = k * k * (3 - 2 * k);
+    x = lerp(opening.x, width / 2, e);
+    y = lerp(opening.y - s0 * 0.7, height / 2, e);
+    s = lerp(s0 * 1.2, min(width, height) * 0.5, e);
+    angle = lerp(-0.08, 0, e);
+    fade = e;
+  }
+  push();
+  translate(x, y);
+  rotate(angle);
+  drawCover(song, -s / 2, -s / 2, s);
+  pop();
+  if (fade > 0) {
+    push();
+    noStroke();
+    fill(255, 250, 241, 255 * fade * fade);
+    rect(0, 0, width, height);
+    pop();
+  }
+  if (t >= DROP_SECONDS) goTo(5);
 }
 
 function drawResult() {
-  background(250, 236, 242);
+  drawDots();
   if (!todaysSong) return goTo(0);
-  const s = todaysSong.song, w = min(420, width - 40), x = (width - w) / 2, y = height / 2 - 170;
+  const song = todaysSong.song, u = U();
+  const cw = min(width * 0.92, 720 * u), ch = cw * 0.64;
+  const cx = (width - cw) / 2, cy = max(96 * u, (height - ch) / 2 - 70 * u);
+  drawSongCard(song, cx, cy, cw, ch, { why: todaysSong.why, onNext: pickTodaysSong });
+  const rw = cw * 0.6, rh = rw * art.ribbon.height / art.ribbon.width;
+  image(art.ribbon, width / 2 - rw / 2, cy - rh * 0.66, rw, rh);
+  push();
   noStroke();
-  fill(255, 248, 240);
-  rect(x, y, w, 220, 16);
-  if (cover) image(cover, width / 2 - 60, y - 140, 120, 120);
-  textAlign(CENTER, TOP);
-  fill(120);
-  textSize(14);
-  text('오늘의 추천곡', width / 2, y + 18);
-  fill(30);
-  textSize(26);
-  text(s.title, x + 20, y + 46, w - 40);
-  fill(90);
-  textSize(15);
-  text(s.artist, width / 2, y + 86);
-  text(s.tags.map(t => '#' + t).join(' '), x + 20, y + 116, w - 40);
-  fill(60);
-  text(todaysSong.why, x + 20, y + 160, w - 40);
+  fill(INK);
+  textFont(TITLE_FONT);
+  textSize(rh * 0.24);
+  textAlign(CENTER, CENTER);
+  text('오늘의 추천곡 ♫', width / 2, cy - rh * 0.66 + rh * 0.42);
+  pop();
 
-  const bw = (w - 20) / 3, by = y + 250;
-  addButton(player ? '■ 멈추기' : '헤드셋 청음하기', x, by, bw, 50, () => listen(s));
-  addButton('다른 곡 다시 뽑기', x + bw + 10, by, bw, 50, pickTodaysSong);
-  addButton('처음으로', x + 2 * (bw + 10), by, bw, 50, startOver);
-  addButton('지도에서 보기', x, by + 62, w, 44, () => { stopListening(); openMap(); });
+  const gap = 14 * u, bw = (cw - 2 * gap) / 3, bh = 66 * u, by = cy + ch + 26 * u;
+  const playing = previewSong === song;
+  addButton(playing ? '■ 멈추기' : '헤드셋 청음하기', cx, by, bw, bh, () => togglePreview(song), { color: TINT.lavender, size: 22 * u });
+  addButton('다른 곡 다시 뽑기', cx + bw + gap, by, bw, bh, pickTodaysSong, { color: TINT.green, size: 22 * u });
+  addButton('처음으로', cx + 2 * (bw + gap), by, bw, bh, startOver, { color: TINT.pink, size: 22 * u });
+  addButton('지도에서 보기', width / 2 - 110 * u, by + bh + 16 * u, 220 * u, 48 * u, () => { stopPreview(); openMap(); },
+    { size: 18 * u });
+
+  const shown = (millis() - dropStart) / 1000 - DROP_SECONDS;   // fade in after the drop
+  if (shown >= 0 && shown < 0.4) {
+    push();
+    noStroke();
+    fill(255, 250, 241, 255 * (1 - shown / 0.4));
+    rect(0, 0, width, height);
+    pop();
+  }
 }
