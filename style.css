@@ -2,102 +2,82 @@ html, body {
   margin: 0;
   padding: 0;
   overflow: hidden;
-  font-family: sans-serif;
+  font-family: 'Gowun Dodum', sans-serif;
+  background: #cfdcb2;
 }
 
 canvas {
   display: block;
 }
 
-/* #2 input panel */
-.form {
-  position: fixed;
-  top: 50%;
-  left: 50%;
-  transform: translate(-50%, -50%);
-  width: 340px;
-  padding: 24px;
-  border-radius: 20px;
-  background: #f6c9d9;
-  display: flex;
-  flex-direction: column;
-  gap: 10px;
-}
-
-.form h3 {
-  margin: 6px 0 0;
-  font-size: 15px;
-}
-
-.form input,
-.form textarea {
-  width: 100%;
+/* The text boxes of #2 and the map search. They sit on top of boxes drawn on the canvas,
+   so they have no background or border of their own. */
+.field {
+  position: absolute;
   box-sizing: border-box;
-  padding: 10px;
-  border: 1px solid #ccc;
-  border-radius: 10px;
-  font-size: 15px;
+  border: none;
+  outline: none;
+  background: transparent;
+  color: #3a3346;
+  font-family: 'Gowun Dodum', sans-serif;
 }
 
-.form textarea {
-  height: 70px;
+.field::placeholder {
+  color: #a69fb2;
+}
+
+.field.area {
   resize: none;
+  line-height: 1.5;
 }
 
-.form .suggestions {
+.map-search {
+  padding: 0 18px;
+  font-size: 17px;
+  background: #fffaf1;
+  border: 2px solid #3a3346;
+  border-radius: 22px;
+}
+
+/* The song suggestions under the title box */
+.suggestions {
+  position: absolute;
+  z-index: 10;
   display: flex;
   flex-direction: column;
-  gap: 4px;
+  gap: 2px;
+  padding: 6px;
+  background: #fffaf1;
+  border: 2px solid #3a3346;
+  border-radius: 16px;
+  box-shadow: 0 6px 16px rgba(58, 51, 70, 0.18);
 }
 
-.form .suggestion {
+.suggestion {
   display: flex;
   align-items: center;
-  gap: 8px;
-  padding: 4px 8px;
-  border-radius: 8px;
-  background: white;
-  font-size: 13px;
+  gap: 10px;
+  padding: 6px 8px;
+  border-radius: 10px;
+  color: #3a3346;
+  font-size: 15px;
   cursor: pointer;
 }
 
-.form .suggestion:hover {
-  background: #fde7ef;
+.suggestion:hover {
+  background: #f7e3ea;
 }
 
-.form .suggestion img {
-  width: 32px;
-  height: 32px;
-  border-radius: 4px;
+.suggestion img {
+  width: 34px;
+  height: 34px;
+  border-radius: 5px;
+  border: 1.5px solid #3a3346;
 }
 
-.form .suggestion .known {
+.suggestion .known {
   margin-left: auto;
   color: #c0407a;
-  font-size: 11px;
-}
-
-.form .genres {
-  display: flex;
-  flex-wrap: wrap;
-  gap: 6px;
-}
-
-.form button {
-  padding: 8px 12px;
-  border: 1px solid #999;
-  border-radius: 16px;
-  background: white;
-  cursor: pointer;
-}
-
-.form button.on {
-  background: #f28fb3;
-  color: white;
-}
-
-.form .submit {
-  margin-top: 8px;
-  padding: 12px;
-  font-size: 16px;
+  font-size: 12px;
+  white-space: nowrap;
 }
