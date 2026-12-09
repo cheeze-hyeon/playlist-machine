@@ -60,9 +60,8 @@ function startOver() {
   music.newVisitor();
   mySong = null;
   todaysSong = null;
-  popSong = null;
-  openSong = null;
-  cardTrail = [];
+  trail = [];
+  trailCmp = [];
   clearPlayer();
   goTo(0);
 }
@@ -114,6 +113,7 @@ function touchEnded(event) {
 
 function mouseWheel(event) {
   if (state !== 3) return;
+  lastMove = millis();
   music.zoomAt(mouseX, mouseY, Math.exp(-event.delta * 0.002));
   return false;
 }

@@ -1,4 +1,6 @@
-// screens/map.js: #3 flying to the map (state 2), #4 the map (state 3), #5 a song's card on the map.
+// screens/map.js: #3 flying to the map (state 2), #4 the 3D map with the playlist (state 3).
+// The playlist starts at the visitor's song; 다음 곡 moves to the closest song not yet visited and
+// says why, in the bar under the map. Tapping a dot moves there too. Dragging turns the map.
 
 const MAP_STYLE = {
   textColor: INK, lineColor: 'rgba(58, 51, 70, 0.16)', linkColor: 'rgba(233, 122, 160, 0.9)',
@@ -7,18 +9,15 @@ const MAP_STYLE = {
 
 let flightStart = 0;
 let landedAt = 0;         // when the visitor's song landed (its bubble pops up)
-let popSong = null;       // the song whose bubble shows after a tap on its dot
-let popCmp = null;        // how it relates to the visitor's song (music.compare)
-let popAt = 0;
-let openSong = null;      // the song whose card is showing (#5)
-let cardFrom = null;      // the song before it: the card shows how the two relate
-let cardCmp = null;
-let cardAt = 0;
-let cardTrail = [];       // songs opened one after another with "next", drawn as a line on the map
-let trailAt = 0;
+let trail = [];           // the playlist: the songs visited, in order, from the visitor's song
+let trailCmp = [];        // trailCmp[i]: how trail[i] relates to trail[i - 1] (music.compare), with its why
+let trailAt = 0;          // when the last move started
+const noPreview = new Set();   // songs iTunes has no preview for
 let dragged = false;
 let pressedOnMap = false;
+let pressX = 0, pressY = 0;
 let lastTouch = -9999;    // fingers get a wider reach around dots
+let lastMove = -9999;     // when the map was last turned or zoomed (it turns by itself when left alone)
 let searchBox = null;
 
 // The hand-drawn browser window the map sits in. Returns the map area inside it.
@@ -65,7 +64,7 @@ function bottomButtons(rightLabel, rightAction) {
 
 function startFlying() {
   flightStart = millis();
-  openSong = null;
+  trail = [];
   music.fit();
 }
 
@@ -113,42 +112,114 @@ function drawFlying() {
   rect(width / 2 - 148 * u, height - 38 * u, 296 * u * e, 10 * u, 5 * u);
   pop();
   if (t === 1) {
-    music.focus(mySong, 2.2);
     goTo(3);
     landedAt = millis();
+    startPlaylist(mySong);
   }
 }
 
-// ---------- #4 and #5 ----------
+// ---------- #4: the map and the playlist ----------
 
 // 지도 보기: the map without putting a song in first (from #1), or with today's song (from #7).
 function openMap() {
-  openSong = null;
-  popSong = null;
-  cardTrail = [];
   goTo(3);
-  if (todaysSong) {
-    music.focus(todaysSong.song, 2.2);
-    showPop(todaysSong.song);
-  } else music.fit();
+  if (todaysSong && mySong) {   // the draw is the first step from the visitor's song
+    trail = [mySong, todaysSong.song];
+    trailCmp = [null, { ...music.compare(mySong, todaysSong.song), why: todaysSong.why }];
+    trailAt = millis();
+    music.focus(todaysSong.song, playZoom());
+  } else if (mySong) startPlaylist(mySong);
+  else {
+    trail = [];
+    music.fit();
+  }
+}
+
+function current() {
+  return trail[trail.length - 1] || null;
+}
+
+function playZoom() {
+  return (music.home ? music.home.zoom : 0.2) * 3;
+}
+
+function startPlaylist(song) {
+  trail = [song];
+  trailCmp = [null];
+  trailAt = millis();
+  music.focus(song, playZoom());
+}
+
+// Moves the playlist to a song: the camera glides there and the bar says why.
+function moveTo(song, why) {
+  const from = current();
+  if (!from) return startPlaylist(song);
+  if (song === from) return;
+  const wasPlaying = previewPlaying(from);
+  trail.push(song);
+  trailCmp.push({ ...music.compare(from, song), ...(why ? { why } : {}) });
+  trailAt = millis();
+  music.focus(song, max(music.view.zoom, playZoom()));
+  if (wasPlaying) playInPlaylist(song);
+  else stopPreview();
+}
+
+function nextSong() {   // the closest song not yet in the playlist
+  const from = current();
+  if (!from) return;
+  const next = music.recommend(from, { serendipity: 0, count: 1, exclude: trail })[0];
+  if (next) moveTo(next.song, next.why);
+}
+
+function previousSong() {
+  if (trail.length < 2) return;
+  const wasPlaying = previewPlaying(current());
+  trail.pop();
+  trailCmp.pop();
+  trailAt = millis();
+  music.focus(current(), max(music.view.zoom, playZoom()));
+  if (wasPlaying) playInPlaylist(current());
+  else stopPreview();
+}
+
+// Plays the song's preview; when it ends, the playlist moves on and plays the next one.
+function playInPlaylist(song) {
+  playPreview(song, {
+    quiet: true,
+    onEnd: () => { nextSong(); if (current() !== song) playInPlaylist(current()); else stopPreview(); },
+    onMissing: () => noPreview.add(song.id),
+  });
+}
+
+function togglePlaylistPlay() {
+  const song = current();
+  if (!song) return;
+  if (previewSong === song && previewAudio) previewAudio.paused ? previewAudio.play() : previewAudio.pause();
+  else if (previewSong === song) stopPreview();
+  else playInPlaylist(song);
 }
 
 function drawMapScreen() {
   drawDots();
-  const area = drawWindow();
+  const area = drawWindow(), u = U(), song = current();
+  const dockH = song ? (narrow() ? 190 * dockUnit(area) : 138 * u) : 0;
+  const mapArea = { x: area.x, y: area.y, w: area.w, h: area.h - dockH };
+  if (millis() - lastMove > 5000 && !pressedOnMap) music.rotateBy(0.2, 0);   // left alone, it turns slowly
   const today = todaysSong && todaysSong.song;
   music.drawMap({
-    area, highlight: [mySong, today].filter(Boolean), unnamed: [mySong, popSong].filter(Boolean), ...MAP_STYLE,
+    area: mapArea, highlight: [mySong, today, song].filter(Boolean), unnamed: [mySong, song].filter(Boolean), ...MAP_STYLE,
   });
-  drawRegions(area);
-  drawTrail();
-  drawAxes(area);
-  const popping = popSong && popSong !== mySong;
-  if (mySong) drawMyPin(area, popping);
-  if (popping) drawPop(area);
-  drawZoomControls(area);
-  if (openSong) drawMapCard(area);
-  bottomButtons(mySong ? '오늘의 곡 뽑으러 가기 ▶' : null, () => { closeCard(); goTo(4); });
+  drawLegend(mapArea);
+  drawAxes(mapArea, [whyBox(mapArea), song && song !== mySong && songBubbleBox(mapArea, song)].filter(Boolean));
+  if (song) drawNeighbours(mapArea, song);
+  drawTrail(mapArea);
+  if (mySong) drawMyPin(mapArea, song && song !== mySong);
+  if (song && song !== mySong) drawCurrentPin(mapArea, song);
+  drawWhy(mapArea);
+  drawZoomControls(mapArea);
+  if (song) drawDock({ x: area.x, y: area.y + area.h - dockH, w: area.w, h: dockH });
+  else drawHint(mapArea, '점을 누르면 그 곡에서 플레이리스트가 시작돼요');
+  bottomButtons(mySong ? '오늘의 곡 뽑으러 가기 ▶' : null, () => { stopPreview(); goTo(4); });
 }
 
 // Inside the map area, with `draw` clipped to it.
@@ -163,57 +234,190 @@ function clipped(area, draw) {
   pop();
 }
 
-// Genre names over their part of the map, fading out as you zoom in.
-function drawRegions(area) {
-  if (!music.home) return;
-  const fade = constrain(map(music.view.zoom / music.home.zoom, 1.4, 3.5, 1, 0), 0, 1);
-  if (fade <= 0) return;
+function drawHint(area, words) {
   const u = U();
+  push();
+  textFont(TITLE_FONT);
+  textSize(max(13, 16 * u));
+  const w = textWidth(words) + 36 * u, h = 40 * u, x = area.x + 12 * u, y = area.y + 14 * u + 5 * 22 * u + 10 * u;   // under the legend
+  drawPill(x, y, w, h, TINT.yellow);
+  noStroke();
+  fill(INK);
+  textAlign(CENTER, CENTER);
+  text(words, x + w / 2, y + h / 2 + 1);
+  pop();
+}
+
+// Which colour is which genre, in the top left corner of the map.
+function drawLegend(area) {
+  const u = U(), h = 22 * u, x = area.x + 14 * u;
+  push();
+  textFont(TITLE_FONT);
+  textSize(max(11, 14 * u));
+  textAlign(LEFT, CENTER);
+  let y = area.y + 14 * u;
+  for (const g of music.genres.slice(0, 5)) {
+    stroke(INK);
+    strokeWeight(1.5);
+    fill(music.genreColor(g));
+    circle(x + 7 * u, y + h / 2, 12 * u);
+    noStroke();
+    fill(INK);
+    text(g, x + 20 * u, y + h / 2 + 1);
+    y += h;
+  }
+  pop();
+}
+
+const AXIS_COLORS = ['#e97aa0', '#5fae7a', '#6b9be0'];
+
+// The three directions of the map, each end labelled: 잔잔한 / 신나는 when the direction follows
+// energy, 어두운 / 밝은 when it follows brightness, and the tags most typical of that end.
+// keepOff: boxes the labels step aside from (the song's bubble and its why).
+function drawAxes(area, keepOff = []) {
+  const axes = music.axes;
+  if (!axes) return;
+  const u = U(), ends = music.axisEnds(), n = narrow() ? 2 : 3;
+  const names = a => Math.abs(a.energy) >= 0.5 ? ['잔잔한', '신나는'] : Math.abs(a.valence) >= 0.5 ? ['어두운', '밝은'] : ['', ''];
   clipped(area, () => {
-    textFont(TITLE_FONT);
-    textSize(28 * u);
+    for (let i = 0; i < 3; i++) {
+      const e = ends[i];
+      if (!e.low || !e.high) continue;
+      const c = color(AXIS_COLORS[i]);
+      c.setAlpha(110);
+      stroke(c);
+      strokeWeight(2);
+      drawingContext.setLineDash([2, 6]);
+      line(e.low.x, e.low.y, e.high.x, e.high.y);
+      drawingContext.setLineDash([]);
+    }
+  });
+  push();
+  textFont(TITLE_FONT);
+  textSize(max(11, 14 * u));
+  const h = 28 * u, m = 10 * u;
+  // the far ends first, so the near labels sit on top
+  const labels = [];
+  axes.forEach((a, i) => {
+    const [lowName, highName] = names(a);
+    for (const [end, name, tags] of [[ends[i].low, lowName, a.low], [ends[i].high, highName, a.high]]) {
+      if (!end) continue;
+      labels.push({ end, i, words: [name, ...tags.slice(0, n).map(t => '#' + t)].filter(Boolean).join(' ') });
+    }
+  });
+  labels.sort((p, q) => q.end.depth - p.end.depth);
+  const placed = keepOff.map(r => ({ x: r.x, y: r.y, w: r.w, h: r.h })), mid = ends.middle || { x: area.x + area.w / 2, y: area.y + area.h / 2 };
+  const right = area.x + area.w - m - 60 * u;   // keeps clear of the zoom buttons
+  for (const { end, i, words } of labels) {
+    const w = textWidth(words) + 22 * u;
+    let cx = end.x, cy = end.y;
+    const inside = cx - w / 2 > area.x + m && cx + w / 2 < right && cy - h / 2 > area.y + m && cy + h / 2 < area.y + area.h - m;
+    if (!inside) {   // off the map: on its edge, in the direction of that end from the middle
+      const dx = cx - mid.x, dy = cy - mid.y;
+      const tx = dx > 0 ? (right - w / 2 - mid.x) / dx : dx < 0 ? (area.x + m + w / 2 - mid.x) / dx : Infinity;
+      const ty = dy > 0 ? (area.y + area.h - m - h / 2 - mid.y) / dy : dy < 0 ? (area.y + m + h / 2 - mid.y) / dy : Infinity;
+      const t = max(0, min(tx, ty));
+      cx = mid.x + dx * t;
+      cy = mid.y + dy * t;
+    }
+    const x = constrain(cx - w / 2, area.x + m, right - w);
+    let y = constrain(cy - h / 2, area.y + m, area.y + area.h - h - m);
+    const down = y < area.y + area.h / 2 ? 1 : -1;   // labels pushed to an edge step aside from each other
+    for (let tries = 0; tries < 6 && placed.some(r => x < r.x + r.w && r.x < x + w && y < r.y + (r.h || h) + 4 && r.y < y + h + 4); tries++) {
+      y += down * (h + 6 * u);
+    }
+    placed.push({ x, y, w });
+    drawingContext.globalAlpha = constrain(0.55 + 0.45 * (end.f - 0.8) / 0.5, 0.55, 1);
+    stroke(AXIS_COLORS[i]);
+    strokeWeight(2);
+    fill(PAPER);
+    rect(x, y, w, h, h / 2);
+    noStroke();
+    fill(INK);
     textAlign(CENTER, CENTER);
-    strokeJoin(ROUND);
-    drawingContext.globalAlpha = fade;
-    for (const r of music.regions()) {
-      stroke(PAPER);
-      strokeWeight(7 * u);
-      fill(lerpColor(color(music.genreColor(r.genre)), color(INK), 0.45));
-      text(r.genre, r.x, r.y);
+    text(words, x + w / 2, y + h / 2 + 1);
+  }
+  pop();
+}
+
+// Faint lines from the song the playlist is on to its closest songs (where 다음 곡 can go).
+function drawNeighbours(area, song) {
+  const p = music.screenPos(song);
+  if (!p) return;
+  clipped(area, () => {
+    stroke(233, 122, 160, 90);
+    strokeWeight(1.5);
+    for (const n of song.near || []) {
+      if (trail.includes(n.song)) continue;
+      const q = music.screenPos(n.song);
+      if (q) line(p.x, p.y, q.x, q.y);
     }
   });
 }
 
-// What the two directions of the map mean: the tags most typical of each edge (music.axes), and
-// 잔잔한 / 신나는 when left to right really follows energy (the map is turned that way as far as it goes).
-function drawAxes(area) {
-  const axes = music.axes;
-  if (!axes) return;
-  const u = U(), n = narrow() ? 2 : 3, tags = list => list.slice(0, n).map(t => '#' + t).join(' ');
-  const h = 30 * u, y = area.y + area.h - h - 12 * u;
+// The playlist's path on the map; the newest step draws itself, with its reason beside it.
+function drawTrail(area) {
+  if (trail.length < 2) return;
+  const u = U(), pts = trail.map(s => music.screenPos(s)), grow = easeOut(since(trailAt, 600));
+  clipped(area, () => {
+    stroke('#e97aa0');
+    strokeWeight(3);
+    drawingContext.setLineDash([8, 6]);
+    noFill();
+    for (let i = 1; i < pts.length; i++) {
+      const a = pts[i - 1], b = pts[i], k = i === pts.length - 1 ? grow : 1;
+      if (a && b) line(a.x, a.y, lerp(a.x, b.x, k), lerp(a.y, b.y, k));
+    }
+    drawingContext.setLineDash([]);
+    noStroke();
+    fill('#e97aa0');
+    for (const q of pts) if (q) circle(q.x, q.y, 9);
+  });
+}
+
+// Why the playlist came here, just under the song (its bubble is above it).
+function whyWords() {
+  const cmp = trailCmp[trailCmp.length - 1];
+  if (!cmp || trail.length < 2) return '';
+  const tags = cmp.sharedTags.length ? cmp.sharedTags.slice(0, 2).map(t => '#' + t).join(' ') + ' 같아요' : '분위기가 비슷해요';
+  return narrow() ? tags : `${tags} · 가까운 순 ${cmp.rank.toLocaleString()}위`;
+}
+
+function whyBox(area) {
+  const u = U(), b = music.screenPos(current()), words = whyWords();
+  if (!b || !words) return null;
   push();
   textFont(TITLE_FONT);
   textSize(max(12, 14 * u));
-  const pill = (label, x, yy, alignRight) => {
-    const w = textWidth(label) + 26 * u, px = alignRight ? x - w : x;
-    drawingContext.globalAlpha = 0.93;
-    drawPill(px, yy, w, h, TINT.cream);
-    drawingContext.globalAlpha = 1;
-    noStroke();
-    fill(INK);
-    textAlign(CENTER, CENTER);
-    text(label, px + w / 2, yy + h / 2 + 1);
+  const w = textWidth(words) + 22 * u, h = 28 * u;
+  pop();
+  return {
+    x: constrain(b.x - w / 2, area.x + 6, area.x + area.w - w - 6), y: constrain(b.y + 20 * u, area.y + 6, area.y + area.h - h - 6), w, h, words,
   };
-  const energy = axes.x.fit >= 0.4;
-  pill(`← ${energy ? '잔잔한 ' : ''}${tags(axes.x.left)}`, area.x + 12 * u, y, false);
-  pill(`${tags(axes.x.right)}${energy ? ' 신나는' : ''} →`, area.x + area.w - 12 * u, y, true);
-  if (axes.y.top.length) pill(`↑ ${tags(axes.y.top)}`, area.x + 12 * u, area.y + 12 * u, false);
-  if (axes.y.bottom.length) pill(`↓ ${tags(axes.y.bottom)}`, area.x + 12 * u, y - h - 8 * u, false);
+}
+
+function drawWhy(area) {
+  const u = U(), box = whyBox(area);
+  if (!box) return;
+  const { x, y, w, h, words } = box;
+  push();
+  textFont(TITLE_FONT);
+  textSize(max(12, 14 * u));
+  scaledAt(x + w / 2, y + h / 2, easeBack(since(trailAt + 500, 300)), () => {
+    stroke('#e97aa0');
+    strokeWeight(2);
+    fill('#fff4f7');
+    rect(x, y, w, h, h / 2);
+    noStroke();
+    fill('#c4507a');
+    textAlign(CENTER, CENTER);
+    text(words, x + w / 2, y + h / 2 + 1);
+  });
   pop();
 }
 
 // The visitor's song: rings around its dot and a bubble with its cover, at any zoom (a small tag
-// while another song's bubble is open). Off the screen, a marker at the edge points to it.
+// while the playlist is on another song). Off the screen, a marker at the edge points to it.
 function drawMyPin(area, small = false) {
   const u = U(), p = music.screenPos(mySong);
   if (!p) return;
@@ -243,7 +447,7 @@ function drawMyPin(area, small = false) {
     textAlign(CENTER, CENTER);
     text('♥ 내 노래', 0, 1);
     pop();
-    addHitArea(ex - tw / 2, ey - th / 2, tw, th, () => music.focus(mySong, max(music.view.zoom, 1.2)));
+    addHitArea(ex - tw / 2, ey - th / 2, tw, th, () => { lastMove = millis(); moveTo(mySong); });
     return;
   }
   push();
@@ -259,7 +463,6 @@ function drawMyPin(area, small = false) {
   fill(music.genreColor(mySong.genre));
   circle(p.x, p.y, 18 * u);
   pop();
-
   if (small) {
     const b = bubbleBox(p.x, p.y, 92 * u, 30 * u, area, 14 * u);
     drawBubble(b, 1, '#fff4f7');
@@ -271,122 +474,162 @@ function drawMyPin(area, small = false) {
     textAlign(CENTER, CENTER);
     text('♥ 내 노래', b.x + b.w / 2, b.y + b.h / 2 + 1);
     pop();
+    addHitArea(b.x, b.y, b.w, b.h, () => moveTo(mySong));
     return;
   }
-  const k = easeBack(since(landedAt, 450)), s = 52 * u, pad = 10 * u;
+  songBubble(area, mySong, p, '♥ 내 노래', '#fff4f7', easeBack(since(landedAt, 450)));
+}
+
+// The song the playlist is on: a ring and a bubble with its cover.
+function drawCurrentPin(area, song) {
+  const u = U(), p = music.screenPos(song);
+  if (!p || p.x < area.x || p.x > area.x + area.w || p.y < area.y || p.y > area.y + area.h) return;
+  push();
+  noFill();
+  stroke('#e97aa0');
+  strokeWeight(3);
+  circle(p.x, p.y, (26 + 4 * sin(millis() / 200)) * u);
+  pop();
+  songBubble(area, song, p, `${trail.length}번째 곡`, PAPER, easeBack(since(trailAt + 350, 400)));
+}
+
+function songBubbleBox(area, song, p = music.screenPos(song)) {
+  if (!p) return null;
+  const u = U(), s = 52 * u, pad = 10 * u;
   push();
   textFont(TITLE_FONT);
   textSize(17 * u);
-  const words = max(textWidth(mySong.title), 80 * u);
+  const words = max(textWidth(song.title), 80 * u);
   pop();
-  const b = bubbleBox(p.x, p.y, s + pad * 3 + min(words, 190 * u), s + pad * 2, area, 16 * u);
-  drawBubble(b, k, '#fff4f7');
+  return bubbleBox(p.x, p.y, s + pad * 3 + min(words, 190 * u), s + pad * 2, area, 16 * u);
+}
+
+function songBubble(area, song, p, label, tint, k) {
+  const u = U(), s = 52 * u, pad = 10 * u, b = songBubbleBox(area, song, p);
+  drawBubble(b, k, tint);
   scaledAt(p.x, p.y, k, () => {
-    drawCover(mySong, b.x + pad, b.y + pad, s);
+    drawCover(song, b.x + pad, b.y + pad, s);
     const tx = b.x + pad * 2 + s, tw = b.w - s - pad * 3;
     noStroke();
     textAlign(LEFT, TOP);
     textFont(TITLE_FONT);
     fill('#e97aa0');
     textSize(13 * u);
-    text('♥ 내 노래', tx, b.y + pad + 1 * u);
+    text(label, tx, b.y + pad + 1 * u);
     fill(INK);
     textSize(17 * u);
-    text(ellipsize(mySong.title, tw), tx, b.y + pad + 18 * u);
+    text(ellipsize(song.title, tw), tx, b.y + pad + 18 * u);
     textFont(BODY_FONT);
     textSize(13 * u);
     fill('#6b6378');
-    text(ellipsize(mySong.artist, tw), tx, b.y + pad + 39 * u);
+    text(ellipsize(song.artist, tw), tx, b.y + pad + 39 * u);
   });
-  if (k > 0.9) addHitArea(b.x, b.y, b.w, b.h, () => openCard(mySong));
 }
 
-function showPop(song) {
-  if (popSong === song) return;
-  popSong = song;
-  popAt = millis();
-  popCmp = mySong && song !== mySong ? music.compare(mySong, song) : null;
-  coverOf(song);   // start looking up its cover
+// ---------- the playlist bar under the map ----------
+
+function dockUnit(area) {   // phones: sized by the width of the window
+  return max(U(), area.w / 400);
 }
 
-// The bubble over a tapped dot: cover (tap to listen), title, artist, how close it is to the
-// visitor's song, and 자세히 for the full card.
-function drawPop(area) {
-  const u = U(), p = music.screenPos(popSong);
-  if (!p) return;
+// The song the playlist is on: cover (tap to listen), title, how it relates to the song before
+// (or how to start), and ◀ ▶ ▶▶: back, listen, next song.
+function drawDock(b) {
+  const song = current(), cmp = trailCmp[trailCmp.length - 1], from = trail[trail.length - 2];
+  addHitArea(b.x, b.y, b.w, b.h, () => {});   // presses on the bar stay on the bar
   push();
-  noFill();
-  stroke('#e97aa0');
-  strokeWeight(3);
-  circle(p.x, p.y, 30 * u);
+  stroke(INK);
+  strokeWeight(2);
+  fill('#fdf3e3');
+  rect(b.x, b.y, b.w, b.h, 0, 0, 22 * U(), 22 * U());
   pop();
-  const k = easeBack(since(popAt, 350)), s = 66 * u, pad = 12 * u, rowH = popCmp ? 22 * u : 0;
-  const w = narrow() ? area.w * 0.9 : 340 * u, h = s + pad * 2 + rowH;
-  const b = bubbleBox(p.x, p.y, w, h, area, 18 * u);
-  drawBubble(b, k);
-  const playing = previewPlaying(popSong);
-  scaledAt(p.x, p.y, k, () => {
-    drawCover(popSong, b.x + pad, b.y + pad, s);
-    noStroke();
-    fill(255, 255, 255, 200);
-    circle(b.x + pad + s / 2, b.y + pad + s / 2, s * 0.44);
-    drawIcon(playing ? 'pause' : 'play', b.x + pad + s / 2 + (playing ? 0 : 2 * u), b.y + pad + s / 2, s * 0.22, previewLoading(popSong) ? 110 : 255);
-    const tx = b.x + pad * 2 + s, tw = b.w - s - pad * 3;
-    noStroke();
-    textAlign(LEFT, TOP);
-    textFont(TITLE_FONT);
-    fill(INK);
-    textSize(18 * u);
-    text(ellipsize(popSong.title, tw), tx, b.y + pad);
-    textFont(BODY_FONT);
-    textSize(13 * u);
-    fill('#6b6378');
-    text(ellipsize(popSong.artist, tw), tx, b.y + pad + 24 * u);
-    text(ellipsize([popSong.genre, ...popSong.tags.slice(0, 2)].filter(Boolean).map(t => '#' + t).join(' '), tw - 80 * u), tx, b.y + pad + 46 * u);
-    if (popCmp) {
-      textFont(TITLE_FONT);
-      fill('#e97aa0');
-      textSize(14 * u);
-      text(ellipsize(`내 노래와 ${popCmp.of.toLocaleString()}곡 중 ${popCmp.rank.toLocaleString()}번째로 가까워요`, b.w - pad * 2), b.x + pad, b.y + pad + s + 6 * u);
-    }
-  });
-  if (k < 0.9) return;
-  addHitArea(b.x, b.y, b.w, b.h, () => openCard(popSong));
-  addHitArea(b.x + pad, b.y + pad, s, s, () => togglePreview(popSong));
-  addButton('자세히 ▸', b.x + b.w - pad - 84 * u, b.y + pad + s - 30 * u, 84 * u, 30 * u, () => openCard(popSong),
-    { color: TINT.lavender, size: 14 * u });
+  const slide = easeOut(since(trailAt, 300));
+  push();
+  drawingContext.globalAlpha = slide;
+  if (narrow()) drawDockTall(b, song, cmp, from);
+  else drawDockWide(b, song, cmp, from);
+  pop();
 }
 
-// The line through the songs opened one after another with "next"; the newest part draws itself.
-function drawTrail() {
-  if (cardTrail.length < 2) return;
-  const pts = cardTrail.map(s => music.screenPos(s)).filter(Boolean), grow = easeOut(since(trailAt, 450));
-  push();
-  stroke('#e97aa0');
-  strokeWeight(3);
-  drawingContext.setLineDash([7, 6]);
-  noFill();
-  for (let i = 1; i < pts.length; i++) {
-    const a = pts[i - 1], b = pts[i], k = i === pts.length - 1 ? grow : 1;
-    line(a.x, a.y, lerp(a.x, b.x, k), lerp(a.y, b.y, k));
-  }
-  drawingContext.setLineDash([]);
+function dockTitle(song, x, y, w, k, label) {
   noStroke();
+  textAlign(LEFT, TOP);
+  textFont(TITLE_FONT);
+  textSize(14 * k);
   fill('#e97aa0');
-  for (const q of pts) circle(q.x, q.y, 9);
-  pop();
+  text(label, x, y);
+  fill(INK);
+  textSize(21 * k);
+  text(ellipsize(song.title, w), x, y + 20 * k);
+  textFont(BODY_FONT);
+  textSize(14 * k);
+  fill('#6b6378');
+  const status = noPreview.has(song.id) ? '미리듣기가 없는 곡이에요' : previewLoading(song) ? '불러오는 중…' : song.artist;
+  text(ellipsize(status, w), x, y + 48 * k);
 }
 
-function drawMapCard(area) {
-  const u = U(), k = easeOut(since(cardAt, 280));
-  const cw = narrow() ? area.w * 0.92 : min(area.w * 0.94, 660 * u), ch = cw * (narrow() ? 1.45 : 0.64);
-  const cx = area.x + (area.w - cw) / 2, cy = area.y + (area.h - ch) / 2 + (1 - k) * 36 * u;
-  addHitArea(cx, cy, cw, ch, () => {});   // clicks on the card stay on the card
+function dockLabel(song) {
+  return song === mySong ? '♥ 내 노래' : `플레이리스트 ${trail.length}번째 곡`;
+}
+
+function startWords() {
+  return trail.length === 1 ? '▶▶ 다음 곡: 가장 가까운 곡으로 이동해요. 점을 눌러도 이동해요.' : '';
+}
+
+function dockControls(song, cx, cy, k) {
+  const playing = previewPlaying(song);
+  addIconButton('prev', cx - 58 * k, cy, 42 * k, previousSong);
+  addIconButton(playing ? 'pause' : 'play', cx, cy, 54 * k, togglePlaylistPlay, TINT.lavender);
+  addIconButton('next', cx + 58 * k, cy, 42 * k, nextSong);
+}
+
+function drawDockWide(b, song, cmp, from) {
+  const u = U(), pad = 14 * u, s = b.h - 2 * pad;
+  drawCover(song, b.x + pad, b.y + pad, s);
+  addHitArea(b.x + pad, b.y + pad, s, s, togglePlaylistPlay);
+  const ctrlW = 190 * u, tx = b.x + pad * 2 + s, tw = min(280 * u, (b.w - s - ctrlW - pad * 5) * 0.42);
   push();
-  drawingContext.globalAlpha = k;
-  drawSongCard(openSong, cx, cy, cw, ch, {
-    onClose: closeCard, onNext: nextSong, link: cardCmp && { from: cardFrom, cmp: cardCmp },
-  });
+  dockTitle(song, tx, b.y + pad, tw, u, dockLabel(song));
+  pop();
+  drawTags([...song.genres, ...song.tags].slice(0, 3).map(t => '#' + t), tx, b.y + pad + 76 * u, tw, 26 * u, cmp && cmp.sharedTags);
+  const sx = tx + tw + pad * 1.5, sw = b.x + b.w - ctrlW - pad - sx;
+  push();
+  if (cmp && from) drawLinkStats(from, cmp, sx, b.y + pad + 6 * u, sw, u, cmp.why);
+  else {
+    noStroke();
+    fill('#6b6378');
+    textFont(BODY_FONT);
+    textSize(15 * u);
+    textAlign(LEFT, TOP);
+    text(startWords(), sx, b.y + pad + 10 * u, sw, b.h - 2 * pad);
+  }
+  pop();
+  const cx = b.x + b.w - ctrlW / 2 - pad / 2, cy = b.y + b.h * 0.38;
+  dockControls(song, cx, cy, u);
+  const [t, total] = previewTime(song);
+  drawProgress(cx - 80 * u, cy + 40 * u, 160 * u, t, total);
+}
+
+function drawDockTall(b, song, cmp, from) {
+  const k = dockUnit(b), pad = 12 * k, s = 66 * k;
+  drawCover(song, b.x + pad, b.y + pad, s);
+  addHitArea(b.x + pad, b.y + pad, s, s, togglePlaylistPlay);
+  const ctrlW = 170 * k, tx = b.x + pad * 2 + s, tw = b.w - s - ctrlW - pad * 3;
+  push();
+  dockTitle(song, tx, b.y + pad - 2 * k, tw, k * 0.9, dockLabel(song));
+  pop();
+  dockControls(song, b.x + b.w - ctrlW / 2 - pad / 2, b.y + pad + s / 2, k * 0.85);
+  const sy = b.y + pad * 2 + s, sw = b.w - 2 * pad;
+  push();
+  if (cmp && from) drawLinkStats(from, cmp, b.x + pad, sy, sw, k * 0.92, cmp.why);
+  else {
+    noStroke();
+    fill('#6b6378');
+    textFont(BODY_FONT);
+    textSize(15 * k);
+    textAlign(LEFT, TOP);
+    text(startWords(), b.x + pad, sy, sw, b.h - (sy - b.y) - pad);
+  }
   pop();
 }
 
@@ -398,11 +641,11 @@ function drawZoomControls(area) {
   fill(PAPER);
   rect(x - size / 2 - 8 * u, y0 - size / 2 - 8 * u, size + 16 * u, 4 * (size + 8 * u) + 8 * u, 26 * u);
   pop();
-  const step = size + 8 * u;
+  const step = size + 8 * u, zoom = f => { lastMove = millis(); music.zoomAt(0, 0, f); };
   addIconButton('search', x, y0, size, () => showMapSearch(!(searchBox && searchBox.elt.style.display !== 'none')));
-  addIconButton('plus', x, y0 + step, size, () => music.zoomAt(area.x + area.w / 2, area.y + area.h / 2, 1.5));
-  addIconButton('minus', x, y0 + 2 * step, size, () => music.zoomAt(area.x + area.w / 2, area.y + area.h / 2, 1 / 1.5));
-  addIconButton('home', x, y0 + 3 * step, size, () => music.fit());
+  addIconButton('plus', x, y0 + step, size, () => zoom(1.5));
+  addIconButton('minus', x, y0 + 2 * step, size, () => zoom(1 / 1.5));
+  addIconButton('home', x, y0 + 3 * step, size, () => { lastMove = millis(); music.fit(); });
   if (searchBox && searchBox.elt.style.display !== 'none') {
     const sw = min(290 * u, area.w - size - 60 * u);
     searchBox.position(x - size / 2 - 16 * u - sw - 10 * u, y0 - 22 * u);
@@ -410,7 +653,7 @@ function drawZoomControls(area) {
   }
 }
 
-// The search field next to the zoom buttons: type a title, press Enter, and the map goes there.
+// The search field next to the zoom buttons: type a title, press Enter, and the playlist goes there.
 function showMapSearch(show) {
   if (!searchBox && show) {
     searchBox = createInput('').attribute('placeholder', '노래 찾기 (제목, 가수)').class('field map-search');
@@ -422,9 +665,7 @@ function showMapSearch(show) {
         first = false;
         const hit = list.find(x => x.song);
         if (!hit) return;
-        closeCard();
-        showPop(hit.song);
-        music.focus(hit.song, 2.5);
+        moveTo(hit.song);
         searchBox.elt.blur();
       });
     });
@@ -433,51 +674,25 @@ function showMapSearch(show) {
   if (show) { searchBox.show(); searchBox.elt.focus(); } else searchBox.hide();
 }
 
-// The full card. from: the song shown next to it (the visitor's, when there is one).
-function openCard(song, from = mySong && song !== mySong ? mySong : null) {
-  if (openSong !== song) stopPreview();
-  openSong = song;
-  cardFrom = from;
-  cardCmp = from ? music.compare(from, song) : null;
-  cardAt = millis();
-  cardTrail = [song];
-  popSong = null;
-}
-
-function closeCard() {
-  stopPreview();
-  openSong = null;
-}
-
-function nextSong() {   // the most similar song not yet opened
-  const next = music.recommend(openSong, { serendipity: 0, count: 1, exclude: cardTrail })[0];
-  if (!next) return;
-  stopPreview();
-  cardFrom = openSong;
-  openSong = next.song;
-  cardCmp = music.compare(cardFrom, openSong);
-  cardAt = trailAt = millis();
-  cardTrail.push(next.song);
-  music.focus(next.song, max(music.view.zoom, 1.5));
-}
-
 function mapPressed() {
   pressedOnMap = true;
   dragged = false;
+  pressX = mouseX;
+  pressY = mouseY;
 }
 
 function mapDragged() {
   if (!pressedOnMap) return;
-  dragged = true;
-  music.panBy(mouseX - pmouseX, mouseY - pmouseY);
+  if (dist(mouseX, mouseY, pressX, pressY) > 6) dragged = true;   // a shaky tap is still a tap
+  if (!dragged) return;
+  lastMove = millis();
+  music.rotateBy(mouseX - pmouseX, mouseY - pmouseY);
 }
 
 function mapReleased() {
   if (pressedOnMap && !dragged) {
     const hit = music.songAt(mouseX, mouseY, millis() - lastTouch < 1500 ? 16 * U() : 6);
-    if (hit === mySong) openCard(mySong);
-    else if (hit) { closeCard(); showPop(hit); }
-    else { closeCard(); popSong = null; }
+    if (hit) { lastMove = millis(); moveTo(hit); }
   }
   pressedOnMap = false;
 }

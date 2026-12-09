@@ -51,7 +51,9 @@ then multiplies the score by 1 + 2 × serendipity when the two songs share no ge
 - `search('비 오는 날 듣기 좋은 노래')` does the same for any sentence.
 - The reason shown with each song: the tags the two share; otherwise 분위기가 가장 비슷한 곡 when the similarity is within 0.05 of the best, 비슷한 분위기의 곡 when it is at least half the best, and 다른 장르에서 골라 봤어요 when they share no genre.
 
-**The map.** Places come from the same vectors. Each song is pulled toward its 6 most similar songs, pushed away from songs closer than 150 units, and pulled gently toward its genre's spot on a circle (`genrePull` 0.02; 0 places songs by similarity alone). 300 steps of this settle the map. Lines join each song to its 3 most similar songs. A visitor's new song lands at the weighted average of its 4 most similar songs, a quarter of the way toward its genre's spot, and settles there; the rest of the map does not move. A map squeezed from 388 numbers has no fixed directions, so it is turned until energy rises from left to right as far as it does; the screen labels each edge with the tags most typical of the songs there (`music.axes`). With only the Korean songs, left to right explained 74% of energy; with the international songs the map is shaped more by genre (12%), so the edges show tags only.
+**The map.** The map is 3D. Its axes are the three directions in which the songs' vectors differ most (principal components). With the current songs they turned out to be energy (correlation 0.81), brightness (0.70) and band against stage pop, so each end is labelled with its typical tags and, for the first two, 잔잔한 / 신나는 and 어두운 / 밝은. Each song starts at its place on those axes; then it is pulled toward its 6 most similar songs and pushed away from songs closer than 150 units, while a weak pull keeps it near its place (`axisPull`). 300 steps of this settle the map, so neighbours are similar songs and the directions still mean something. A visitor's new song lands near its 4 most similar songs and settles there; the rest of the map does not move.
+
+**The playlist.** On the map, the playlist starts at the visitor's song. 다음 곡 moves to the closest song not yet visited (`recommend` with serendipity 0); tapping a dot moves there too. The bar under the map says why (shared tags, how close it is among all songs, energy and brightness of both songs), and the map draws the path.
 
 **Done ahead of time.** Reading 2,700 songs and laying out the map takes about a minute and a half, so *Rebuild map* on `tools/index.html` saves it as `data/index.json`: each song's vector (one byte per number), place and most similar songs, and the average vector. The machine loads that in about a second and runs the model only on what is new: visitors' sentences, and songs added or changed since the map was built.
 
@@ -66,7 +68,7 @@ index.html            loads everything
 sketch.js             which screen is showing; mouse and keys
 screens/ui.js         the shared look: pictures, colours, fonts (Jua, Gowun Dodum), buttons, song card, player
 screens/machine.js    #1 machine (노래 넣기, 지도 보기, albums to take out and play), #2 input panel with song suggestions
-screens/map.js        #3 flying to the map, #4 map (your song, bubbles, edge labels), #5 song details
+screens/map.js        #3 flying to the map, #4 the 3D map with the playlist bar and axis labels
 screens/result.js     #6 ready to draw, #6-A the album drops out, #7 today's song
 assets/ui/            the hand-drawn pictures
 engine/engine.js      the music engine
