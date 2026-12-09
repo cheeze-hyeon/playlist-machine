@@ -16,17 +16,17 @@ function drawReady() {
   pop();
   const bw = min(area.w * 0.86, 640 * u), bh = bw * art.speech_bubble.height / art.speech_bubble.width;
   const bx = width / 2 - bw / 2, by = area.y + area.h * 0.14;
-  image(art.speech_bubble, bx, by, bw, bh);
-  push();
-  noStroke();
-  fill(INK);
-  textFont(TITLE_FONT);
-  textSize(bw * 0.058);
-  textAlign(CENTER, CENTER);
-  text('오늘의 곡을 뽑으시겠습니까?', width / 2, by + bh * 0.42);
-  pop();
+  scaledAt(width / 2, by + bh, easeBack(since(screenAt, 450)), () => {
+    image(art.speech_bubble, bx, by, bw, bh);
+    noStroke();
+    fill(INK);
+    textFont(TITLE_FONT);
+    textSize(bw * 0.058);
+    textAlign(CENTER, CENTER);
+    text('오늘의 곡을 뽑으시겠습니까?', width / 2, by + bh * 0.42);
+  });
   addButton('오늘의 곡 뽑기 ♫', width / 2 - 180 * u, by + bh + 36 * u, 360 * u, 84 * u, pickTodaysSong,
-    { color: TINT.green, size: 32 * u });
+    { color: TINT.green, size: 32 * u, scale: 1 + 0.03 * sin(millis() / 260) });
   bottomButtons('← 지도로 돌아가기', () => goTo(3));
 }
 
@@ -107,27 +107,39 @@ function drawResult() {
   drawDots();
   if (!todaysSong) return goTo(0);
   const song = todaysSong.song, u = U();
-  const cw = min(width * 0.92, 720 * u), ch = cw * 0.64;
-  const cx = (width - cw) / 2, cy = max(96 * u, (height - ch) / 2 - 70 * u);
-  drawSongCard(song, cx, cy, cw, ch, { why: todaysSong.why, onNext: pickTodaysSong });
-  const rw = cw * 0.6, rh = rw * art.ribbon.height / art.ribbon.width;
-  image(art.ribbon, width / 2 - rw / 2, cy - rh * 0.66, rw, rh);
+  const cw = narrow() ? width * 0.9 : min(width * 0.92, 720 * u), ch = cw * (narrow() ? 1.45 : 0.64);
+  const cx = (width - cw) / 2, cy = narrow() ? 70 * u : max(96 * u, (height - ch) / 2 - 70 * u);
+  if (!todaysSong.cmp && mySong) todaysSong.cmp = music.compare(mySong, song);
+  drawSongCard(song, cx, cy, cw, ch, {
+    why: todaysSong.why, onNext: pickTodaysSong, link: todaysSong.cmp && { from: mySong, cmp: todaysSong.cmp },
+  });
+  const rw = cw * 0.6, rh = rw * art.ribbon.height / art.ribbon.width, drop = easeBack(since(screenAt + 120, 520));
+  const ry = cy - rh * 0.66 - (1 - drop) * 60 * u;
   push();
+  drawingContext.globalAlpha = constrain(drop, 0, 1);
+  image(art.ribbon, width / 2 - rw / 2, ry, rw, rh);
   noStroke();
   fill(INK);
   textFont(TITLE_FONT);
   textSize(rh * 0.24);
   textAlign(CENTER, CENTER);
-  text('오늘의 추천곡 ♫', width / 2, cy - rh * 0.66 + rh * 0.42);
+  text('오늘의 추천곡 ♫', width / 2, ry + rh * 0.42);
   pop();
 
-  const gap = 14 * u, bw = (cw - 2 * gap) / 3, bh = 66 * u, by = cy + ch + 26 * u;
-  const playing = previewSong === song;
-  addButton(playing ? '■ 멈추기' : '헤드셋 청음하기', cx, by, bw, bh, () => togglePreview(song), { color: TINT.lavender, size: 22 * u });
-  addButton('다른 곡 다시 뽑기', cx + bw + gap, by, bw, bh, pickTodaysSong, { color: TINT.green, size: 22 * u });
-  addButton('처음으로', cx + 2 * (bw + gap), by, bw, bh, startOver, { color: TINT.pink, size: 22 * u });
-  addButton('지도에서 보기', width / 2 - 110 * u, by + bh + 16 * u, 220 * u, 48 * u, () => { stopPreview(); openMap(); },
-    { size: 18 * u });
+  const playing = previewPlaying(song), toMap = () => { stopPreview(); openMap(); };
+  if (narrow()) {   // two by two under the card
+    const gap = 10 * u, bw = (cw - gap) / 2, bh = 62 * u, by = cy + ch + 18 * u;
+    addButton(playing ? '■ 멈추기' : '헤드셋 청음하기', cx, by, bw, bh, () => togglePreview(song), { color: TINT.lavender, size: 21 * u });
+    addButton('다른 곡 다시 뽑기', cx + bw + gap, by, bw, bh, pickTodaysSong, { color: TINT.green, size: 21 * u });
+    addButton('처음으로', cx, by + bh + gap, bw, bh, startOver, { color: TINT.pink, size: 21 * u });
+    addButton('지도에서 보기', cx + bw + gap, by + bh + gap, bw, bh, toMap, { size: 21 * u });
+  } else {
+    const gap = 14 * u, bw = (cw - 2 * gap) / 3, bh = 66 * u, by = cy + ch + 26 * u;
+    addButton(playing ? '■ 멈추기' : '헤드셋 청음하기', cx, by, bw, bh, () => togglePreview(song), { color: TINT.lavender, size: 22 * u });
+    addButton('다른 곡 다시 뽑기', cx + bw + gap, by, bw, bh, pickTodaysSong, { color: TINT.green, size: 22 * u });
+    addButton('처음으로', cx + 2 * (bw + gap), by, bw, bh, startOver, { color: TINT.pink, size: 22 * u });
+    addButton('지도에서 보기', width / 2 - 110 * u, by + bh + 16 * u, 220 * u, 48 * u, toMap, { size: 18 * u });
+  }
 
   const shown = (millis() - dropStart) / 1000 - DROP_SECONDS;   // fade in after the drop
   if (shown >= 0 && shown < 0.4) {

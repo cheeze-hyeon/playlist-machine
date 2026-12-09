@@ -42,7 +42,41 @@ function watchFonts() {
 
 // One design unit: 1 at 1280 x 800 (or 800 x 1280 standing up), smaller or larger with the window.
 function U() {
-  return width >= height ? min(width / 1280, height / 800) : min(width / 800, height / 1280);
+  const u = width >= height ? min(width / 1280, height / 800) : min(width / 800, height / 1280);
+  return width < 500 ? max(u, 0.6) : u;   // phones: big enough to read and tap
+}
+
+// Narrow screens (phones held upright) stack things instead of putting them side by side.
+function narrow() {
+  return width < 600 && height > width;
+}
+
+// ---------- motion ----------
+
+let screenAt = 0;   // when the current screen appeared (set by goTo in sketch.js)
+
+// 0 to 1 over `ms` milliseconds after `start`.
+function since(start, ms) {
+  return constrain((millis() - start) / ms, 0, 1);
+}
+
+function easeOut(t) {
+  return 1 - pow(1 - t, 3);
+}
+
+function easeBack(t) {   // overshoots a little, then settles: things pop in
+  const c = 1.7;
+  return 1 + (c + 1) * pow(t - 1, 3) + c * pow(t - 1, 2);
+}
+
+// Draws what `draw` draws, scaled by k around (cx, cy).
+function scaledAt(cx, cy, k, draw) {
+  push();
+  translate(cx, cy);
+  scale(max(k, 0.001));
+  translate(-cx, -cy);
+  draw();
+  pop();
 }
 
 // ---------- backgrounds ----------
@@ -101,20 +135,25 @@ function over(x, y, w, h) {
   return mouseX > x && mouseX < x + w && mouseY > y && mouseY < y + h;
 }
 
+// How big a button is as its screen appears: each pops in a little after the one before.
+function popIn() {
+  return easeBack(since(screenAt + 40 * min(buttons.length, 8), 320));
+}
+
 // A pill button. Screens call this while drawing; a click inside runs onClick.
-// options: { color, size (text size), disabled, icon (name drawn before the label) }
+// options: { color, size (text size), disabled, scale (1: normal) }
 function addButton(label, x, y, w, h, onClick, options = {}) {
   const hot = !options.disabled && over(x, y, w, h), lift = hot ? 2 : 0;
-  push();
-  if (options.disabled) drawingContext.globalAlpha = 0.45;
-  drawPill(x, y - lift, w, h, options.color || TINT.cream);
-  noStroke();
-  fill(INK);
-  textFont(TITLE_FONT);
-  textSize(options.size || h * 0.4);
-  textAlign(CENTER, CENTER);
-  text(label, x + w / 2, y + h / 2 - lift + 1);
-  pop();
+  scaledAt(x + w / 2, y + h / 2, popIn() * (options.scale || 1) * (hot ? 1.03 : 1), () => {
+    if (options.disabled) drawingContext.globalAlpha = 0.45;
+    drawPill(x, y - lift, w, h, options.color || TINT.cream);
+    noStroke();
+    fill(INK);
+    textFont(TITLE_FONT);
+    textSize(options.size || h * 0.4);
+    textAlign(CENTER, CENTER);
+    text(label, x + w / 2, y + h / 2 - lift + 1);
+  });
   if (hot) cursor('pointer');
   if (!options.disabled) buttons.push({ x, y, w, h, onClick });
 }
@@ -136,19 +175,19 @@ function drawIcon(name, cx, cy, size, alpha = 255) {
 // A round icon button: a soft circle with the icon in it.
 function addIconButton(name, cx, cy, size, onClick, fillHex = PAPER) {
   const hot = over(cx - size / 2, cy - size / 2, size, size);
-  push();
-  stroke(INK);
-  strokeWeight(2);
-  fill(hot ? '#f3ecff' : fillHex);
-  circle(cx, cy, size);
-  pop();
-  drawIcon(name, cx, cy, size * 0.5);
+  scaledAt(cx, cy, popIn() * (hot ? 1.08 : 1), () => {
+    stroke(INK);
+    strokeWeight(2);
+    fill(hot ? '#f3ecff' : fillHex);
+    circle(cx, cy, size);
+    drawIcon(name, cx, cy, size * 0.5);
+  });
   if (hot) cursor('pointer');
   buttons.push({ x: cx - size / 2, y: cy - size / 2, w: size, h: size, onClick });
 }
 
-// Small tag pills in a row; returns the height used.
-function drawTags(tags, x, y, maxW, h) {
+// Small tag pills in a row; returns the height used. lit: tags drawn in lavender (the rest cream).
+function drawTags(tags, x, y, maxW, h, lit = null) {
   push();
   textFont(BODY_FONT);
   textSize(h * 0.48);
@@ -156,7 +195,7 @@ function drawTags(tags, x, y, maxW, h) {
   tags.forEach((t, i) => {
     const w = textWidth(t) + h * 0.9;
     if (cx + w > x + maxW && cx > x) { cx = x; cy += h + 6; }
-    drawPill(cx, cy, w, h, i === 0 ? TINT.lavender : TINT.cream);
+    drawPill(cx, cy, w, h, (lit ? lit.includes(t.replace(/^#/, '')) : i === 0) ? TINT.lavender : TINT.cream);
     noStroke();
     fill(INK);
     textAlign(CENTER, CENTER);
@@ -189,6 +228,18 @@ function drawProgress(x, y, w, t, total) {
 function clock(s) {
   s = Math.floor(s || 0);
   return `${Math.floor(s / 60)}:${String(s % 60).padStart(2, '0')}`;
+}
+
+// The string, cut with … to fit in width w (in the current font).
+function ellipsize(str, w) {
+  str = String(str || '');
+  if (textWidth(str) <= w) return str;
+  let lo = 0, hi = str.length;
+  while (lo < hi) {
+    const mid = (lo + hi + 1) >> 1;
+    if (textWidth(str.slice(0, mid) + '…') <= w) lo = mid; else hi = mid - 1;
+  }
+  return str.slice(0, lo) + '…';
 }
 
 // Text that wraps inside a width, at most `lines` lines.
@@ -252,16 +303,25 @@ function drawCover(song, x, y, s) {
 let previewAudio = null;
 let previewSong = null;
 
-function playPreview(song) {
+// options: { onEnd (instead of stopping), quiet (no YouTube when there is no preview) }
+function playPreview(song, options = {}) {
   stopPreview();
+  previewSong = song;
   if (!song.preview) {   // not looked up yet: look it up, then play
-    music.details(song, s => { if (s.preview) playPreview(s); else if (s.youtube) window.open(s.youtube); });
+    music.details(song, s => {
+      if (previewSong !== song) return;   // something else was played meanwhile
+      if (s.preview) playPreview(s, options);
+      else {
+        previewSong = null;
+        if (options.onMissing) options.onMissing(song);
+        else if (s.youtube && !options.quiet) window.open(s.youtube);
+      }
+    });
     return;
   }
   previewAudio = new Audio(song.preview);
-  previewSong = song;
-  previewAudio.onended = stopPreview;
-  previewAudio.play();
+  previewAudio.onended = () => (options.onEnd ? options.onEnd() : stopPreview());
+  previewAudio.play().catch(() => {});
 }
 
 function stopPreview() {
@@ -271,13 +331,23 @@ function stopPreview() {
 }
 
 function togglePreview(song) {
-  if (previewSong === song) stopPreview();
+  if (previewSong === song && previewAudio && previewAudio.paused) previewAudio.play();
+  else if (previewSong === song) stopPreview();
   else playPreview(song);
+}
+
+// Playing, or being looked up to play (not paused).
+function previewPlaying(song) {
+  return previewSong === song && !(previewAudio && previewAudio.paused);
 }
 
 function restartPreview(song) {
   if (previewSong === song && previewAudio) previewAudio.currentTime = 0;
   else playPreview(song);
+}
+
+function previewLoading(song) {
+  return previewSong === song && !previewAudio;
 }
 
 function previewTime(song) {
@@ -286,14 +356,16 @@ function previewTime(song) {
 
 // ---------- the song card (#5 on the map, #7 today's song) ----------
 
-// Draws a song on the cream card. options: { why, onNext, onClose }
+// Draws a song on the cream card. options: { why, onNext, onClose, link: { from, cmp } (how it relates
+// to the song before: drawn in place of the note) }
 function drawSongCard(song, x, y, w, h, options = {}) {
+  if (h > w * 0.9) return drawSongCardTall(song, x, y, w, h, options);
   const u = w / 640, p = 40 * u;
   image(art.card_cream, x, y, w, h);
   const s = h * 0.5;
   drawCover(song, x + p, y + p, s);
   addHitArea(x + p, y + p, s, s, () => togglePreview(song));
-  const playing = previewSong === song;
+  const playing = previewPlaying(song);
   push();
   noStroke();
   fill(255, 255, 255, 200);
@@ -315,11 +387,12 @@ function drawSongCard(song, x, y, w, h, options = {}) {
   fill('#6b6378');
   text(song.artist, cx, y + p + titleLines * 34 * u + 6 * u);
   let ty = y + p + titleLines * 34 * u + 36 * u;
-  ty += drawTags([...song.genres, ...song.tags].slice(0, 4).map(t => '#' + t), cx, ty, cw, 28 * u) + 12 * u;
+  const link = options.link && options.link.cmp;
+  ty += drawTags([...song.genres, ...song.tags].slice(0, 4).map(t => '#' + t), cx, ty, cw, 28 * u, link && link.sharedTags) + 12 * u;
   fill(INK);
   textSize(15 * u);
-  const note = options.why || (song.comments.length ? song.comments[song.comments.length - 1].text : song.description);
-  wrapText(note, cx, ty, cw, 3, 21 * u);
+  if (link) drawLinkStats(options.link.from, link, cx, ty, cw, u, options.why);
+  else wrapText(options.why || noteOf(song), cx, ty, cw, 3, 21 * u);
   pop();
 
   const [t, total] = previewTime(song), by = y + h - p - 70 * u;
@@ -329,4 +402,148 @@ function drawSongCard(song, x, y, w, h, options = {}) {
   addIconButton(playing ? 'pause' : 'play', mid, my, 52 * u, () => togglePreview(song), TINT.lavender);
   if (options.onNext) addIconButton('next', mid + 70 * u, my, 40 * u, options.onNext);
   if (options.onClose) addIconButton('close', x + w - p * 0.7, y + p * 0.7, 36 * u, options.onClose);
+}
+
+// The same card for phones: cover on top, words under it, player at the bottom.
+function drawSongCardTall(song, x, y, w, h, options) {
+  const u = w / 400, p = 30 * u, s = w * 0.5, playing = previewPlaying(song);
+  image(art.card_cream, x, y, w, h);
+  const cx = x + (w - s) / 2;
+  drawCover(song, cx, y + p, s);
+  addHitArea(cx, y + p, s, s, () => togglePreview(song));
+  push();
+  noStroke();
+  fill(255, 255, 255, 200);
+  circle(cx + s / 2, y + p + s / 2, s * 0.3);
+  pop();
+  drawIcon(playing ? 'pause' : 'play', cx + s / 2 + (playing ? 0 : 3 * u), y + p + s / 2, s * 0.15);
+  let ty = y + p + s + 18 * u;
+  push();
+  noStroke();
+  fill(INK);
+  textAlign(LEFT, TOP);
+  textFont(TITLE_FONT);
+  textSize(26 * u);
+  wrapText(song.title, x + p, ty, w - 2 * p, 2, 30 * u);
+  ty += (textWidth(song.title) > w - 2 * p ? 2 : 1) * 30 * u + 4 * u;
+  textFont(BODY_FONT);
+  textSize(16 * u);
+  fill('#6b6378');
+  text(song.artist, x + p, ty);
+  ty += 28 * u;
+  const link = options.link && options.link.cmp;
+  ty += drawTags([...song.genres, ...song.tags].slice(0, 4).map(t => '#' + t), x + p, ty, w - 2 * p, 28 * u, link && link.sharedTags) + 12 * u;
+  fill(INK);
+  textSize(15 * u);
+  if (link) drawLinkStats(options.link.from, link, x + p, ty, w - 2 * p, u, options.why);
+  else wrapText(options.why || noteOf(song), x + p, ty, w - 2 * p, 3, 21 * u);
+  pop();
+  const [t, total] = previewTime(song), by = y + h - p - 76 * u;
+  drawProgress(x + p, by, w - 2 * p, t, total);
+  const my = by + 54 * u, mid = x + w / 2;
+  addIconButton('prev', mid - 64 * u, my, 42 * u, () => restartPreview(song));
+  addIconButton(playing ? 'pause' : 'play', mid, my, 54 * u, () => togglePreview(song), TINT.lavender);
+  if (options.onNext) addIconButton('next', mid + 64 * u, my, 42 * u, options.onNext);
+  if (options.onClose) addIconButton('close', x + w - p * 0.8, y + p * 0.8, 38 * u, options.onClose);
+}
+
+function noteOf(song) {
+  return song.comments.length ? song.comments[song.comments.length - 1].text : song.description;
+}
+
+// ---------- between two songs ----------
+
+// How a song relates to the one before it (cmp from music.compare): where it came from and why,
+// how close it is among all songs, and its energy and brightness next to the other song's.
+// About 84 units high.
+function drawLinkStats(from, cmp, x, y, w, u, why) {
+  push();
+  noStroke();
+  fill(INK);
+  textAlign(LEFT, TOP);
+  textFont(TITLE_FONT);
+  textSize(16 * u);
+  const name = from === mySong ? '내 노래' : `「${from.title}」`;
+  text(ellipsize(`${name}에서 · ${why || cmp.why}`, w), x, y);
+
+  // closeness: a bar, and the rank among all songs
+  const by = y + 28 * u;
+  textFont(BODY_FONT);
+  textSize(14 * u);
+  const rank = `${cmp.of.toLocaleString()}곡 중 ${cmp.rank.toLocaleString()}번째`;
+  const lw = textWidth('가까운 정도') + 10 * u, bw = max(40 * u, w - lw - textWidth(rank) - 12 * u);
+  fill('#6b6378');
+  text('가까운 정도', x, by);
+  stroke(INK);
+  strokeWeight(1.5);
+  fill('#f1eadf');
+  rect(x + lw, by + 2 * u, bw, 14 * u, 7 * u);
+  noStroke();
+  fill('#e97aa0');
+  rect(x + lw + 1, by + 3 * u, (bw - 2) * cmp.closeness, 12 * u, 6 * u);
+  fill(INK);
+  text(rank, x + lw + bw + 10 * u, by);
+
+  // energy and brightness: where each song sits, an arrow from the song before to this one
+  const sy = by + 30 * u, half = (w - 14 * u) / 2;
+  slider('에너지', cmp.energy, x, sy, half, u);
+  slider('밝기', cmp.valence, x + half + 14 * u, sy, half, u);
+  pop();
+}
+
+function slider(label, [a, b], x, y, w, u) {
+  noStroke();
+  fill('#6b6378');
+  textFont(BODY_FONT);
+  textSize(14 * u);
+  textAlign(LEFT, TOP);
+  text(label, x, y);
+  const lx = x + textWidth(label) + 10 * u, lw = w - (lx - x) - 8 * u, my = y + 10 * u;
+  stroke('#cfc6d8');
+  strokeWeight(3 * u);
+  line(lx, my, lx + lw, my);
+  if (a == null || b == null) return;
+  const ax = lx + lw * a, bx = lx + lw * b;
+  stroke('#e97aa0');
+  strokeWeight(2 * u);
+  if (abs(bx - ax) > 8 * u) {
+    line(ax, my, bx, my);
+    const d = bx > ax ? 1 : -1;
+    line(bx - d * 6 * u, my - 4 * u, bx - d * 1 * u, my);
+    line(bx - d * 6 * u, my + 4 * u, bx - d * 1 * u, my);
+  }
+  stroke(INK);
+  strokeWeight(1.5);
+  fill(PAPER);
+  circle(ax, my, 9 * u);
+  fill('#e97aa0');
+  circle(bx, my, 11 * u);
+}
+
+// ---------- speech bubbles on the map ----------
+
+// A rounded box with a tail pointing at (px, py), placed above the point (or below near the top),
+// kept inside `area`. Returns the box { x, y, w, h }. k: pop-in scale.
+function bubbleBox(px, py, w, h, area, gap) {
+  const below = py - gap - h < area.y + 6;
+  const x = constrain(px - w / 2, area.x + 8, area.x + area.w - w - 8);
+  const y = below ? py + gap : py - gap - h;
+  return { x, y, w, h, below, px, py };
+}
+
+function drawBubble(b, k = 1, fillHex = PAPER) {
+  scaledAt(b.px, b.py, k, () => {
+    const r = 16 * U(), tw = 11 * U(), tx = constrain(b.px, b.x + r + tw, b.x + b.w - r - tw);
+    const ty = b.below ? b.y : b.y + b.h, tip = b.below ? b.py + 6 : b.py - 6;
+    noStroke();
+    fill(58, 51, 70, 28);
+    rect(b.x + 4, b.y + 6, b.w, b.h, r);
+    stroke(INK);
+    strokeWeight(2.2);
+    fill(fillHex);
+    rect(b.x, b.y, b.w, b.h, r);
+    triangle(tx - tw, ty, tx + tw, ty, b.px, tip);
+    noStroke();
+    rect(tx - tw + 2, ty - (b.below ? -2 : 3), 2 * tw - 4, 4);   // hides the box edge inside the tail
+  });
 }

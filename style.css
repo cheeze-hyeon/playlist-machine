@@ -8,6 +8,7 @@ html, body {
 
 canvas {
   display: block;
+  touch-action: none;   /* on phones, drags move the map instead of the page */
 }
 
 /* The text boxes of #2 and the map search. They sit on top of boxes drawn on the canvas,

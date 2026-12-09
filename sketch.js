@@ -37,10 +37,19 @@ function draw() {
   if (state === 4) drawReady();
   if (state === 6) drawDispense();
   if (state === 5) drawResult();
+  // a quick fade into screens that have no entrance of their own
+  if ([0, 3, 4].includes(state) && millis() - screenAt < 260) {
+    push();
+    noStroke();
+    fill(255, 250, 241, 255 * (1 - easeOut(since(screenAt, 260))));
+    rect(0, 0, width, height);
+    pop();
+  }
 }
 
 function goTo(next) {
   state = next;
+  screenAt = millis();
   showInputForm(state === 1);
   showMapSearch(false);
 }
@@ -51,10 +60,20 @@ function startOver() {
   music.newVisitor();
   mySong = null;
   todaysSong = null;
+  popSong = null;
+  openSong = null;
+  cardTrail = [];
+  clearPlayer();
   goTo(0);
 }
 
-function mousePressed() {
+// Only presses on the canvas count; text boxes and the suggestion list handle their own.
+function onCanvas(event) {
+  return !event || !event.target || event.target.tagName === 'CANVAS';
+}
+
+function mousePressed(event) {
+  if (!onCanvas(event)) return;
   for (let i = buttons.length - 1; i >= 0; i--) {   // the last drawn is on top
     const b = buttons[i];
     if (mouseX > b.x && mouseX < b.x + b.w && mouseY > b.y && mouseY < b.y + b.h) {
@@ -65,12 +84,32 @@ function mousePressed() {
   if (state === 3) mapPressed();
 }
 
-function mouseDragged() {
-  if (state === 3) mapDragged();
+function mouseDragged(event) {
+  if (onCanvas(event) && state === 3) mapDragged();
 }
 
-function mouseReleased() {
-  if (state === 3) mapReleased();
+function mouseReleased(event) {
+  if (onCanvas(event) && state === 3) mapReleased();
+}
+
+// Phones: a tap is handled once (returning false stops the browser's extra mouse click after it).
+function touchStarted(event) {
+  lastTouch = millis();
+  if (!onCanvas(event)) return;
+  mousePressed(event);
+  return false;
+}
+
+function touchMoved(event) {
+  if (!onCanvas(event)) return;
+  mouseDragged(event);
+  return false;
+}
+
+function touchEnded(event) {
+  if (!onCanvas(event)) return;
+  mouseReleased(event);
+  return false;
 }
 
 function mouseWheel(event) {

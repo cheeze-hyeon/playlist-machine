@@ -6,7 +6,7 @@ A visitor puts in a song they love and a sentence about it. The song joins a map
 
 Open the folder in VS Code and start **Live Server** on `index.html` (right-click → Open with Live Server). Opening `index.html` directly does not work, because the browser then blocks `data/songs.csv`.
 
-The machine knows about 2,700 Korean songs and is ready about a second after it opens. The language model that reads visitors' sentences is downloaded the first time (about 120 MB); after that the browser keeps it. On the exhibition computer, open the page once beforehand in the same browser.
+The machine knows about 9,100 songs (2,700 Korean, 6,400 international) and is ready about a second after it opens. The language model that reads visitors' sentences is downloaded the first time (about 120 MB); after that the browser keeps it. On the exhibition computer, open the page once beforehand in the same browser.
 
 The demo costs nothing to run: the model runs in the browser, and song search (iTunes) needs no key.
 
@@ -38,7 +38,7 @@ The screens follow the storyboard (#1–#7) in the designer's hand-drawn pastel 
 
 The model was picked in a small hand test of Korean mood sentences: it put 9 of 17 expected songs in the top four, against 5 for paraphrase-multilingual-MiniLM. Adding tags to the text raised a larger test to 16 of 25.
 
-**Similarity.** Two songs are as similar as the cosine of their vectors (their dot product, as both have length 1): 1 is the same direction, 0 unrelated. A song is compared with every other song, which takes about 3 ms for 2,700.
+**Similarity.** Two songs are as similar as the cosine of their vectors (their dot product, as both have length 1): 1 is the same direction, 0 unrelated. A song is compared with every other song, which takes about 10 ms for 9,100.
 
 **Recommendations.** For a song, the engine takes its similarity *s* to every other song and turns it into a score
 
@@ -51,7 +51,7 @@ then multiplies the score by 1 + 2 × serendipity when the two songs share no ge
 - `search('비 오는 날 듣기 좋은 노래')` does the same for any sentence.
 - The reason shown with each song: the tags the two share; otherwise 분위기가 가장 비슷한 곡 when the similarity is within 0.05 of the best, 비슷한 분위기의 곡 when it is at least half the best, and 다른 장르에서 골라 봤어요 when they share no genre.
 
-**The map.** Places come from the same vectors. Each song is pulled toward its 6 most similar songs, pushed away from songs closer than 150 units, and pulled gently toward its genre's spot on a circle (`genrePull` 0.02; 0 places songs by similarity alone). 300 steps of this settle the map. Lines join each song to its 3 most similar songs. A visitor's new song lands at the weighted average of its 4 most similar songs, a quarter of the way toward its genre's spot, and settles there; the rest of the map does not move.
+**The map.** Places come from the same vectors. Each song is pulled toward its 6 most similar songs, pushed away from songs closer than 150 units, and pulled gently toward its genre's spot on a circle (`genrePull` 0.02; 0 places songs by similarity alone). 300 steps of this settle the map. Lines join each song to its 3 most similar songs. A visitor's new song lands at the weighted average of its 4 most similar songs, a quarter of the way toward its genre's spot, and settles there; the rest of the map does not move. A map squeezed from 388 numbers has no fixed directions, so it is turned until energy rises from left to right as far as it does; the screen labels each edge with the tags most typical of the songs there (`music.axes`). With only the Korean songs, left to right explained 74% of energy; with the international songs the map is shaped more by genre (12%), so the edges show tags only.
 
 **Done ahead of time.** Reading 2,700 songs and laying out the map takes about a minute and a half, so *Rebuild map* on `tools/index.html` saves it as `data/index.json`: each song's vector (one byte per number), place and most similar songs, and the average vector. The machine loads that in about a second and runs the model only on what is new: visitors' sentences, and songs added or changed since the map was built.
 
@@ -65,14 +65,15 @@ then multiplies the score by 1 + 2 × serendipity when the two songs share no ge
 index.html            loads everything
 sketch.js             which screen is showing; mouse and keys
 screens/ui.js         the shared look: pictures, colours, fonts (Jua, Gowun Dodum), buttons, song card, player
-screens/machine.js    #1 machine (노래 넣기, 지도 보기), #2 input panel with song suggestions
-screens/map.js        #3 flying to the map, #4 map, #5 song details
+screens/machine.js    #1 machine (노래 넣기, 지도 보기, albums to take out and play), #2 input panel with song suggestions
+screens/map.js        #3 flying to the map, #4 map (your song, bubbles, edge labels), #5 song details
 screens/result.js     #6 ready to draw, #6-A the album drops out, #7 today's song
 assets/ui/            the hand-drawn pictures
 engine/engine.js      the music engine
-data/songs.csv        every song: about 2,700 well-known Korean songs plus the team's picks
+data/songs.csv        every song: about 2,700 well-known Korean songs, 6,400 international ones and the team's picks
 data/index.json       every song read and placed on the map ahead of time
 data/visitors.json    visitors' songs saved from the exhibition computer
+data/international-*  the 20,000 international tracks (MusicBrainz) the international songs were picked from
 tools/index.html      the song data page: visitors, AI labels, rebuilding the map
 tools/make_catalog.py adds more songs with AI (optional, needs Python)
 libraries/p5.min.js   p5.js 1.10

@@ -1,7 +1,11 @@
-// screens/machine.js: #1 the machine (state 0) and #2 the input panel (state 1).
+// screens/machine.js: #1 the machine (state 0) with the album player, and #2 the input panel (state 1).
 
 let shelf = [];            // the nine songs in the machine window
 let shelfChangedAt = 0;
+let shelfSwapAt = Array(9).fill(-9999);   // when each slot got its album (it pops in)
+let flyingAlbum = null;    // an album on its way from a slot to the player: { song, x, y, s, at }
+const player = { queue: [], index: -1, missing: new Set(), at: 0, spin: 0 };   // albums taken out of the machine
+let toggledAt = {};        // genre pills on #2 bounce when tapped
 let inputOpenedAt = 0;
 let form = null;           // the text boxes of #2; everything else on #2 is drawn on the canvas
 let chosenGenres = [];
@@ -32,9 +36,14 @@ function updateShelf() {
   }
   if (millis() - shelfChangedAt > 4000) {   // one album changes every 4 seconds
     shelfChangedAt = millis();
-    const next = music.randomSongs(30, { withCover: true }).find(s => !shelf.includes(s)) || music.randomSongs(1)[0];
-    shelf[floor(random(9))] = next;
+    const i = floor(random(9));
+    shelf[i] = newAlbum();
+    shelfSwapAt[i] = millis();
   }
+}
+
+function newAlbum() {
+  return music.randomSongs(30, { withCover: true }).find(s => !shelf.includes(s) && !player.queue.includes(s)) || music.randomSongs(1)[0];
 }
 
 // The covers in the nine slots. swap: { slot: song } shows another song in a slot.
@@ -42,51 +51,219 @@ function drawShelf(m, swap = {}) {
   for (let i = 0; i < 9; i++) {
     const r = slotRect(m, i), song = swap[i] || shelf[i];
     if (!song || song === 'empty') continue;
-    const s = min(r.w, r.h) * 0.86;
-    drawCover(song, r.x + (r.w - s) / 2, r.y + (r.h - s) / 2, s);
+    const s = min(r.w, r.h) * 0.86, k = easeBack(since(shelfSwapAt[i], 380));
+    if (k <= 0) continue;
+    scaledAt(r.x + r.w / 2, r.y + r.h / 2, k, () => drawCover(song, r.x + (r.w - s) / 2, r.y + (r.h - s) / 2, s));
   }
 }
 
 function drawMachine() {
   drawDots();
   updateShelf();
-  const u = U(), landscape = width > height * 1.1, m = homeMachine();
-  image(art.cloud_1, m.x - m.w * 0.5, m.y + m.h * 0.12, m.w * 0.5, m.w * 0.31);
+  const u = U(), landscape = width > height * 1.1, m = homeMachine(), now = millis();
+  const home = { ...m };
+  m.y += 4 * u * sin(now / 900);   // the machine floats a little
+  const drift = 10 * u * sin(now / 2600);
+  image(art.cloud_1, m.x - m.w * 0.5 + drift, home.y + m.h * 0.12, m.w * 0.5, m.w * 0.31);
   image(art.vending_machine, m.x, m.y, m.w, m.h);
   drawShelf(m);
   addHitArea(m.x + m.w * 0.15, m.y + m.h * 0.25, m.w * 0.7, m.h * 0.6, openInput);
+  for (let i = 0; i < 9; i++) {   // each album: take it out and listen
+    const r = slotRect(m, i);
+    if (over(r.x, r.y, r.w, r.h) && !flyingAlbum) {
+      push();
+      noFill();
+      stroke('#e97aa0');
+      strokeWeight(4 * u);
+      rect(r.x + 2, r.y + 2, r.w - 4, r.h - 4, 10 * u);
+      pop();
+    }
+    addHitArea(r.x, r.y, r.w, r.h, () => takeAlbum(i, m));
+  }
 
-  // the speech bubble with the instructions, and the two buttons under it
+  // the speech bubble with the instructions, the two buttons, and the player
   const bw = landscape ? min(width - m.x - m.w - 80 * u, 520 * u) : width * 0.88;
   const bh = bw * art.speech_bubble.height / art.speech_bubble.width;
   const bx = landscape ? m.x + m.w + (width - m.x - m.w - bw) / 2 : (width - bw) / 2;
-  const by = landscape ? height / 2 - bh * 0.9 : m.y + m.h + 20 * u;
-  image(art.speech_bubble, bx, by, bw, bh);
-  push();
-  noStroke();
-  fill(INK);
-  textAlign(CENTER, CENTER);
-  textFont(TITLE_FONT);
-  textSize(bw * 0.062);
-  text('노래를 입력하세요', bx + bw / 2, by + bh * 0.32);
-  textFont(BODY_FONT);
-  textSize(bw * 0.04);
-  text('음악을 입력한 후 새로운 곡을 뽑으세요', bx + bw / 2, by + bh * 0.53);
-  pop();
-
+  const by = landscape ? height / 2 - bh * 0.9 : home.y + m.h + 20 * u;
   const gap = bw * 0.04, w = (bw - gap) / 2, h = bw * 0.13, y = by + bh + 24 * u;
+  // standing up there is no room for both: the player takes the bubble's place once it has an album
+  const box = landscape ? { x: bx, y: y + h + 26 * u, w: bw, h: min(150 * u, height - y - h - 50 * u) }
+    : player.queue.length || flyingAlbum ? { x: bx, y: by, w: bw, h: bh } : null;
+  if (landscape || !box) {
+    const bob = 3 * u * sin(now / 900 + 1.5);
+    image(art.speech_bubble, bx, by + bob, bw, bh);
+    push();
+    noStroke();
+    fill(INK);
+    textAlign(CENTER, CENTER);
+    textFont(TITLE_FONT);
+    textSize(bw * 0.062);
+    text('노래를 입력하세요', bx + bw / 2, by + bob + bh * 0.32);
+    textFont(BODY_FONT);
+    textSize(bw * 0.04);
+    text('음악을 입력한 후 새로운 곡을 뽑으세요', bx + bw / 2, by + bob + bh * 0.53);
+    pop();
+  }
+  if (box) drawPlayer(box);
+
   addButton('노래 넣기', bx, y, w, h, openInput, { color: TINT.pink });
   addButton('지도 보기', bx + w + gap, y, w, h, openMap, { color: TINT.lavender });
-  if (!music.ready) {
+  const note = !music.ready ? music.status : !landscape && !box ? '자판기 속 앨범을 누르면 미리 들을 수 있어요' : '';
+  const ny = landscape ? box.y + box.h + 12 * u : y + h + 12 * u;   // under the player when it is beside the buttons
+  if (note && ny + 18 * u < height) {
     push();
     noStroke();
     fill(INK);
     textFont(BODY_FONT);
-    textSize(14 * max(0.8, u));
+    textSize(max(12, 14 * u));
     textAlign(CENTER, TOP);
-    text(music.status, bx + bw / 2, y + h + 16 * u);
+    text(note, bx + bw / 2, ny);
     pop();
   }
+  if (flyingAlbum) drawFlyingAlbum(box);
+}
+
+// ---------- the album player ----------
+
+// Takes the album out of slot i: it flies to the player and plays (a 30-second preview).
+function takeAlbum(i, m) {
+  const song = shelf[i];
+  if (!song || flyingAlbum) return;
+  const r = slotRect(m, i);
+  flyingAlbum = { song, x: r.x + r.w / 2, y: r.y + r.h / 2, s: min(r.w, r.h) * 0.86, at: millis() };
+  music.details(song);   // look up its preview while it flies
+  shelf[i] = newAlbum();
+  shelfSwapAt[i] = millis() + 500;
+}
+
+function drawFlyingAlbum(box) {
+  const f = flyingAlbum, t = since(f.at, 650), e = easeOut(t), to = playerCover(box);
+  const x = lerp(f.x, to.x, e), y = lerp(f.y, to.y, e) - sin(PI * e) * 120 * U(), s = lerp(f.s * 1.15, to.s, e);
+  push();
+  translate(x, y);
+  rotate(sin(PI * e) * 0.5);
+  drawCover(f.song, -s / 2, -s / 2, s);
+  pop();
+  if (t >= 1) {
+    flyingAlbum = null;
+    player.queue.push(f.song);
+    player.at = millis();
+    playAt(player.queue.length - 1);
+  }
+}
+
+function playerCover(b) {
+  const pad = b.h * 0.093, s = min(b.h - 2 * pad, b.w * 0.28);
+  return { x: b.x + pad + s / 2, y: b.y + b.h / 2, s };
+}
+
+function playAt(i) {
+  player.index = i;
+  const song = player.queue[i];
+  playPreview(song, { quiet: true, onEnd: playerNext, onMissing: () => player.missing.add(song.id) });
+}
+
+function playerNext() {
+  if (player.index < player.queue.length - 1) playAt(player.index + 1);
+  else stopPreview();
+}
+
+function playerPrev() {
+  const song = player.queue[player.index];
+  if (previewSong === song && previewTime(song)[0] > 3) restartPreview(song);
+  else playAt(max(0, player.index - 1));
+}
+
+function playerToggle() {
+  const song = player.queue[player.index];
+  if (previewSong === song && previewAudio) previewAudio.paused ? previewAudio.play() : previewAudio.pause();
+  else playAt(player.index);
+}
+
+function clearPlayer() {
+  stopPreview();
+  player.queue = [];
+  player.index = -1;
+  flyingAlbum = null;
+}
+
+// The player: a record spinning out from under the cover, the song, a progress bar and buttons.
+function drawPlayer(b) {
+  const q = b.h / 150, pad = 14 * q;
+  push();
+  noStroke();
+  fill(58, 51, 70, 30);
+  rect(b.x + 5, b.y + 7, b.w, b.h, 22 * q);
+  stroke(INK);
+  strokeWeight(2.5);
+  fill(PAPER);
+  rect(b.x, b.y, b.w, b.h, 22 * q);
+  pop();
+  if (!player.queue.length) {
+    push();
+    noStroke();
+    fill(INK);
+    textAlign(CENTER, CENTER);
+    textFont(TITLE_FONT);
+    textSize(19 * q);
+    text('♪ 자판기 속 앨범을 눌러 보세요', b.x + b.w / 2, b.y + b.h * 0.4);
+    textFont(BODY_FONT);
+    textSize(14 * q);
+    fill('#6b6378');
+    text('앨범을 꺼내 30초 미리듣기로 들어요', b.x + b.w / 2, b.y + b.h * 0.62);
+    pop();
+    return;
+  }
+  const song = player.queue[player.index], c = playerCover(b), s = c.s;
+  if (!song) return;
+  const playing = previewSong === song && previewAudio && !previewAudio.paused;
+  if (playing) player.spin += deltaTime * 0.004;
+  const out = s * (0.12 + 0.18 * easeOut(since(player.at, 600)));   // the record slides out
+  push();   // the record
+  translate(c.x + out, c.y);
+  rotate(player.spin);
+  noStroke();
+  fill('#2d2833');
+  circle(0, 0, s * 0.96);
+  noFill();
+  stroke(255, 255, 255, 28);
+  strokeWeight(1);
+  for (let r = 0.5; r < 0.94; r += 0.09) circle(0, 0, s * r);
+  stroke(255, 255, 255, 80);
+  strokeWeight(2);
+  arc(0, 0, s * 0.8, s * 0.8, -0.6, 0.1);
+  noStroke();
+  fill(music.genreColor(song.genre));
+  circle(0, 0, s * 0.32);
+  fill(PAPER);
+  circle(0, 0, s * 0.05);
+  pop();
+  scaledAt(c.x, c.y, easeBack(since(player.at, 420)), () => drawCover(song, c.x - s / 2, c.y - s / 2, s));
+
+  const tx = c.x + out + s * 0.48 + 12 * q, tw = b.x + b.w - pad - tx;   // past the record
+  push();
+  noStroke();
+  textAlign(LEFT, TOP);
+  textFont(TITLE_FONT);
+  textSize(19 * q);
+  fill(INK);
+  text(ellipsize(song.title, tw - 40 * q), tx, b.y + pad);
+  textAlign(RIGHT, TOP);
+  textFont(BODY_FONT);
+  textSize(13 * q);
+  fill('#6b6378');
+  text(`${player.index + 1}/${player.queue.length}`, b.x + b.w - pad, b.y + pad + 3 * q);
+  textAlign(LEFT, TOP);
+  const status = player.missing.has(song.id) ? '미리듣기가 없는 곡이에요' : previewLoading(song) ? '불러오는 중…' : song.artist;
+  text(ellipsize(status, tw), tx, b.y + pad + 26 * q);
+  pop();
+  const [t, total] = previewTime(song);
+  drawProgress(tx, b.y + pad + 52 * q, tw, t, total);
+  const my = b.y + b.h - pad - 19 * q, mid = tx + tw / 2;
+  addIconButton('prev', mid - 50 * q, my, 36 * q, playerPrev);
+  addIconButton(playing ? 'pause' : 'play', mid, my, 44 * q, playerToggle, TINT.lavender);
+  addIconButton('next', mid + 50 * q, my, 36 * q, playerNext);
 }
 
 function openInput() {
@@ -162,7 +339,10 @@ function drawInput() {
   for (const g of music.genres.slice(0, 5)) {
     const gw = textWidth(g) + 44 * s, on = chosenGenres.includes(g);
     if (gx + gw > x + w) { gx = x; y += 56 * s; }
-    addButton(g, gx, y, gw, 46 * s, () => toggleGenre(g), { color: on ? GENRE_COLORS[g] || TINT.pink : TINT.cream, size: 19 * s });
+    const b = since(toggledAt[g] || -9999, 300);
+    addButton(g, gx, y, gw, 46 * s, () => toggleGenre(g), {
+      color: on ? GENRE_COLORS[g] || TINT.pink : TINT.cream, size: 19 * s, scale: 1 + 0.18 * sin(PI * b) * (1 - b),
+    });
     gx += gw + 10 * s;
   }
   pop();
@@ -173,6 +353,7 @@ function drawInput() {
 }
 
 function toggleGenre(g) {
+  toggledAt[g] = millis();
   if (chosenGenres.includes(g)) chosenGenres = chosenGenres.filter(x => x !== g);
   else if (chosenGenres.length < 5) chosenGenres.push(g);
 }
@@ -209,7 +390,7 @@ function placeForm(boxes) {
     el.style('visibility', 'visible');
     el.position(b.x + inset, b.y + (area ? 10 * boxes.s : 0));
     el.size(b.w - 2 * inset, b.h - (area ? 20 * boxes.s : 0));
-    el.style('font-size', `${round((area ? 16 : 19) * boxes.s)}px`);
+    el.style('font-size', `${max(16, round((area ? 16 : 19) * boxes.s))}px`);   // under 16px, iPhones zoom in
   }
   if (boxes) {
     form.list.position(boxes.titleBox.x + 10 * boxes.s, boxes.titleBox.y + boxes.titleBox.h + 4);
