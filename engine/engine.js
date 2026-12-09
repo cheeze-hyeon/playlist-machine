@@ -11,9 +11,10 @@
 //   Number columns in songs.csv (energy, valence, acoustic, tempo) are added on when present.
 //   Similar songs have vectors that point the same way (cosine similarity).
 //   recommend() ranks songs by similarity; serendipity widens the draw and favours other genres.
-//   The map is drawn from the same vectors: each song is pulled toward its most similar songs
-//   (and, a little, toward its genre's spot; genrePull: 0 turns that off). The map is then turned so
-//   that energy rises from left to right, and `axes` says which tags sit at each edge.
+//   The map is 3D, from the same vectors: each song starts at its place along the three main
+//   directions of all the vectors (principal components: with the current songs energy, brightness,
+//   and pop against band), then is pulled toward its most similar songs. `axes` says which tags sit
+//   at each end of the three directions.
 //   Until the model has loaded, or with no internet, a simple word matcher stands in.
 //   suggest() finds songs while someone types, in the machine and online (iTunes Search, no key).
 
@@ -29,7 +30,8 @@
                            // other genres in the data follow
     colors: ['#9b8cf2', '#5fbf8f', '#f28fb3', '#f2b84b', '#6fb2f2', '#c08cf2', '#f29a6f'],
     lines: 3,              // lines drawn from each song to its closest songs (0: none)
-    genrePull: 0.02,       // how strongly songs gather around their genre's spot (0: by similarity only)
+    mapSize: 700,          // the map's spread along each axis, in map units
+    axisPull: 0.005,       // how strongly songs keep to their place on the axes (against similar songs' pull)
     float: true,           // songs drift gently on the map
     visitors: null,        // earlier visitors to show, as saved by download() (data/visitors.json)
     online: true,          // suggest() also searches iTunes
@@ -52,7 +54,7 @@
       this.options = { ...DEFAULTS, ...options };
       this.ready = false;
       this.status = 'starting';
-      this.view = { x: 0, y: 0, zoom: 1 };
+      this.view = { x: 0, y: 0, z: 0, zoom: 1, yaw: -0.55, pitch: 0.3 };
       this._rows = rowsOf(data);
       this._model = null;
       this._goal = null;
@@ -92,7 +94,6 @@
     // read and the map laid out here, which is fine for a few hundred songs.
     async _start() {
       const indexed = this._useIndex(this.options.index);
-      if (indexed) this._orient();
       if (!indexed) {   // the word matcher first, so the map shows at once
         this._setVectors(this.songs, this.songs.map(s => wordVector(songText(s))), true);
         this.layout();
@@ -109,8 +110,8 @@
           this._model = null;
         }
       }
-      for (const s of this.songs) {   // offline with an index: new songs wait at their genre's spot
-        if (!s.vec && !s.placed) Object.assign(s, this._anchor(s.genre));
+      for (const s of this.songs) {   // offline with an index: new songs wait in the middle
+        if (!s.vec && !s.placed) Object.assign(s, { x: 0, y: 0, z: 0, _t: [0, 0, 0], placed: true });
       }
       this.ready = true;
       this.status = this._model ? 'ready' : 'ready (simple word matching)';
@@ -198,13 +199,13 @@
     _useIndex(index) {
       if (!index || !Array.isArray(index.songs) || index.model !== (this.options.model || 'words')) return false;
       this._mean = decodeF32(index.mean);
-      this._scale = index.scale || 1;
       const at = index.songs.map(e => this._byId.get(e.id) || null);
       index.songs.forEach((e, i) => {
         const s = at[i];
         if (!s) return;
         s.x = e.x;
         s.y = e.y;
+        s.z = e.z || 0;
         s.placed = true;
         if (e.h !== textKey(songText(s))) return;   // its words changed since: read it again
         s.tvec = unit(decodeQ8(e.v, e.s));
@@ -217,8 +218,14 @@
           s.near = e.n.map(j => at[j]).filter(o => o && o.indexed).map(o => ({ song: o, similarity: dot(s.vec, o.vec) }));
         }
       });
+      const indexed = at.some(s => s && s.indexed);
+      if (indexed && index.axes) {   // the axes the map was built on, for placing new songs
+        this._frame = { w: index.axes.w.map(decodeF32), c: index.axes.c };
+        for (const s of this.songs) if (s.vec) this._target(s);
+        this._describeAxes();
+      } else if (indexed) this._arrange();   // a flat index from before the 3D map: lay it out again here
       this._fitted = false;
-      return at.some(s => s && s.indexed);
+      return indexed;
     }
 
     // What the Rebuild map button on tools/index.html saves as data/index.json.
@@ -227,11 +234,11 @@
       const round = x => Math.round(x * 10) / 10;
       return {
         version: 1, model: this.options.model || 'words', built: new Date().toISOString(),
-        scale: this._scale, mean: encode(this._mean),
+        mean: encode(this._mean), axes: this._frame && { w: this._frame.w.map(encode), c: this._frame.c },
         songs: list.map(s => {
           const q = quantize(s.tvec);
           return {
-            id: s.id, h: textKey(songText(s)), x: round(s.x), y: round(s.y), s: q.scale, v: q.data,
+            id: s.id, h: textKey(songText(s)), x: round(s.x), y: round(s.y), z: round(s.z), s: q.scale, v: q.data,
             n: s.near.map(n => at.get(n.song)).filter(i => i !== undefined),
           };
         }),
@@ -531,76 +538,84 @@
 
     // ---------- the map ----------
 
+    // Places every song in 3D. Each song first goes to its place along the three main directions of
+    // all songs' vectors (principal components; with the current songs they are energy, brightness,
+    // and pop against band). Then it is pulled toward its most similar songs and pushed off songs
+    // too close, while a weak pull (axisPull) keeps it near its place on the axes.
     layout() {
-      this._scale = Math.max(1, Math.sqrt(this.songs.length / 40));   // more songs, bigger map
       this._findNear(this.songs);
-      const spread = (this.options.genrePull > 0 ? 160 : 500) * this._scale;
-      for (const s of this.songs) {
-        const a = this._anchor(s.genre), r = rand(s.id);
-        s.x = a.x + (r() - 0.5) * spread;
-        s.y = a.y + (r() - 0.5) * spread;
+      this._arrange();
+    }
+
+    _arrange() {
+      const list = this.songs.filter(s => s.vec);   // songs not read yet are placed when they are
+      this._frame = list.length >= 10 ? frameOf(list, this.options.mapSize) : null;
+      for (const s of list) {
+        const t = this._target(s), r = rand(s.id);
+        [s.x, s.y, s.z] = [t[0] + (r() - 0.5) * 20, t[1] + (r() - 0.5) * 20, t[2] + (r() - 0.5) * 20];
         s.placed = true;
       }
       const steps = 300;
-      for (let k = 0; k < steps; k++) {
-        if (k % 30 === 0) this.status = `laying out the map ${Math.round((100 * k) / steps)}%`;
-        this._relax(this.songs, 1 - k / steps);
-      }
-      this._orient();
+      for (let k = 0; k < steps; k++) this._relax(list, 1 - k / steps);
+      this._describeAxes();
     }
 
-    // Turns the map so energy rises from left to right (the map has no fixed directions of its own),
-    // then finds the tags most typical of each edge. Sets this.axes:
-    //   { x: { left: [tags], right: [tags], stat: 'energy', fit }, y: { top: [tags], bottom: [tags] } }
-    // fit: how much of the songs' energy their left-right place explains (0-1).
-    _orient() {
-      const list = this.songs.filter(s => s.placed && Number.isFinite(s.stats.energy));
+    // A song's place on the three axes (remembered as song._t).
+    _target(s) {
+      const f = this._frame;
+      s._t = f && s.vec ? f.w.map((w, i) => dot(s.vec, w) - f.c[i]) : [0, 0, 0];
+      return s._t;
+    }
+
+    // this.axes: for each of the three directions, the tags most typical of its two ends and how it
+    // goes with energy and valence (-1 to 1): [{ low: [tags], high: [tags], energy, valence }] (x, y, z)
+    _describeAxes() {
       this._regions = null;
       this._fitted = false;
-      if (list.length < 20) { this.axes = null; return; }
-      const n = list.length, mx = mean(list, s => s.x), my = mean(list, s => s.y), me = mean(list, s => s.stats.energy);
-      let xx = 0, xy = 0, yy = 0, xe = 0, ye = 0, ee = 0;
-      for (const s of list) {
-        const x = s.x - mx, y = s.y - my, e = s.stats.energy - me;
-        xx += x * x; xy += x * y; yy += y * y; xe += x * e; ye += y * e; ee += e * e;
-      }
-      const det = xx * yy - xy * xy;
-      if (!det || !ee) { this.axes = null; return; }
-      const bx = (yy * xe - xy * ye) / det, by = (xx * ye - xy * xe) / det;
-      const turn = -Math.atan2(by, bx), c = Math.cos(turn), sn = Math.sin(turn);
-      for (const s of this.songs) {
-        if (!Number.isFinite(s.x)) continue;
-        [s.x, s.y] = [s.x * c - s.y * sn, s.x * sn + s.y * c];
-      }
-      this._turn = (this._turn || 0) + turn;
-      const words = (key, low, high, skip = []) => {
-        const placed = this.songs.filter(s => s.placed && s.tags.length).sort((a, b) => a[key] - b[key]);
-        const cut = Math.round(placed.length * 0.2), all = countTags(placed), min = Math.max(8, placed.length * 0.008);
-        const typical = group => {
-          const here = countTags(group);
-          return [...here].filter(([t]) => all.get(t) >= min && !skip.includes(t))
-            .map(([t, k]) => [t, (k / group.length) / (all.get(t) / placed.length) * Math.log(k)])
-            .sort((a, b) => b[1] - a[1]).slice(0, 3).map(([t]) => t);
-        };
-        return { [low]: typical(placed.slice(0, cut)), [high]: typical(placed.slice(-cut)) };
+      const placed = this.songs.filter(s => s.placed && s.tags.length);
+      if (placed.length < 20) { this.axes = null; return; }
+      const all = countTags(placed), min = Math.max(8, placed.length * 0.008), used = new Set();
+      const typical = group => {
+        const here = countTags(group);
+        const words = [...here].filter(([t]) => all.get(t) >= min && !used.has(t))
+          .map(([t, k]) => [t, (k / group.length) / (all.get(t) / placed.length) * Math.log(k)])
+          .sort((a, b) => b[1] - a[1]).slice(0, 3).map(([t]) => t);
+        words.forEach(t => used.add(t));   // each end gets words of its own
+        return words;
       };
-      const x = { ...words('x', 'left', 'right'), stat: 'energy', fit: Math.round(((bx * xe + by * ye) / ee) * 100) / 100 };
-      this.axes = { x, y: words('y', 'top', 'bottom', [...x.left, ...x.right]) };   // up-down: other words
+      this.axes = ['x', 'y', 'z'].map(key => {
+        const sorted = [...placed].sort((a, b) => a[key] - b[key]), cut = Math.round(sorted.length * 0.2);
+        return {
+          low: typical(sorted.slice(0, cut)), high: typical(sorted.slice(-cut)),
+          energy: correlation(placed, s => s[key], s => s.stats.energy),
+          valence: correlation(placed, s => s[key], s => s.stats.valence),
+        };
+      });
     }
 
-    // Where each genre's songs are on the map, middle of each, on screen: [{ genre, x, y, count }]
+    // Where each genre's songs are, middle of each, on screen: [{ genre, x, y, count }]
     regions() {
       if (!this._regions || this._regions.songs !== this.songs.length) {
         const spots = this.genres.map(genre => {
           const list = this.songs.filter(s => s.placed && s.genre === genre);
-          return { genre, count: list.length, x: median(list.map(s => s.x)), y: median(list.map(s => s.y)) };
+          return { genre, count: list.length, at: ['x', 'y', 'z'].map(k => median(list.map(s => s[k]))) };
         }).filter(r => r.count >= 10);
         this._regions = { songs: this.songs.length, spots };
       }
-      const a = this._area || { x: 0, y: 0, w: 0, h: 0 };
-      return this._regions.spots.map(r => ({
-        ...r, x: a.x + a.w / 2 + (r.x - this.view.x) * this.view.zoom, y: a.y + a.h / 2 + (r.y - this.view.y) * this.view.zoom,
-      }));
+      return this._regions.spots.map(r => ({ genre: r.genre, count: r.count, ...this._project(...r.at) })).filter(r => r.f);
+    }
+
+    // The three axes drawn through the point the camera looks at, on screen, for labels:
+    // [{ low: {x, y, f, depth}, high: {...} }] (x, y, z), and `middle`, that point.
+    // length: how far out, in map units (default: 2.4 x mapSize).
+    axisEnds(length = 2.4 * this.options.mapSize) {
+      const v = this.view, c = [v.x, v.y, v.z];
+      const ends = [0, 1, 2].map(i => {
+        const at = sign => c.map((x, j) => (j === i ? x + sign * length : x));
+        return { low: this._project(...at(-1)), high: this._project(...at(1)) };
+      });
+      ends.middle = this._project(...c);
+      return ends;
     }
 
     _findNear(list) {
@@ -619,7 +634,7 @@
         if (o === song || !o.vec) continue;
         const similarity = dot(song.vec, o.vec);
         scored.push({ song: o, similarity });
-        const near = o.near.filter(n => n.song !== song);
+        const near = (o.near || []).filter(n => n.song !== song);
         if (near.length < SPRINGS || similarity > near[near.length - 1].similarity) {
           near.push({ song, similarity });
           near.sort((a, b) => b.similarity - a.similarity);
@@ -632,96 +647,106 @@
       if (place) this._place(song);
     }
 
-    _anchor(genre) {
-      const k = this.genres.indexOf(genre), n = this.genres.length;
-      if (k < 0 || n < 2 || !(this.options.genrePull > 0)) return { x: 0, y: 0 };
-      const angle = -Math.PI / 2 + (2 * Math.PI * k) / n + (this._turn || 0), r = 300 * (this._scale || 1);
-      return { x: r * Math.cos(angle), y: r * Math.sin(angle) };
-    }
-
-    // One step of the map: songs push each other apart, similar songs and genres pull together.
-    // Only songs within REACH push, found through a grid, so thousands of songs stay quick.
+    // One step of the map: songs push each other apart, similar songs pull together, and each song
+    // is pulled a little toward its place on the axes. Only songs within REACH push, found through
+    // a grid, so thousands of songs stay quick.
     _relax(movers, heat) {
-      const maxStep = 1 + 25 * heat, grid = new Map(), cell = REACH;
+      const maxStep = 1 + 25 * heat, grid = new Map(), cell = REACH, pull = this.options.axisPull;
+      const key = (x, y, z) => ((x + 512) * 1024 + (y + 512)) * 1024 + (z + 512);
       for (const o of this.songs) {
-        const key = Math.floor(o.x / cell) * 65536 + Math.floor(o.y / cell);
-        if (!grid.has(key)) grid.set(key, []);
-        grid.get(key).push(o);
+        if (!o.placed) continue;
+        const k = key(Math.floor(o.x / cell), Math.floor(o.y / cell), Math.floor(o.z / cell));
+        if (!grid.has(k)) grid.set(k, []);
+        grid.get(k).push(o);
       }
       for (const s of movers) {
-        let fx = 0, fy = 0;
-        const cx = Math.floor(s.x / cell), cy = Math.floor(s.y / cell);
+        let fx = 0, fy = 0, fz = 0;
+        const cx = Math.floor(s.x / cell), cy = Math.floor(s.y / cell), cz = Math.floor(s.z / cell);
         for (let gx = cx - 1; gx <= cx + 1; gx++) {
           for (let gy = cy - 1; gy <= cy + 1; gy++) {
-            for (const o of grid.get(gx * 65536 + gy) || []) {
-              if (o === s) continue;
-              let dx = s.x - o.x, dy = s.y - o.y;
-              const d2 = dx * dx + dy * dy;
-              if (d2 > REACH * REACH) continue;
-              if (d2 < 0.01) { dx = Math.random() - 0.5; dy = Math.random() - 0.5; }
-              const d = Math.sqrt(Math.max(d2, 1)), push = 16000 / (d * d * d);
-              fx += dx * push;
-              fy += dy * push;
+            for (let gz = cz - 1; gz <= cz + 1; gz++) {
+              for (const o of grid.get(key(gx, gy, gz)) || []) {
+                if (o === s) continue;
+                let dx = s.x - o.x, dy = s.y - o.y, dz = s.z - o.z;
+                const d2 = dx * dx + dy * dy + dz * dz;
+                if (d2 > REACH * REACH) continue;
+                if (d2 < 0.01) { dx = Math.random() - 0.5; dy = Math.random() - 0.5; dz = Math.random() - 0.5; }
+                const d = Math.sqrt(Math.max(d2, 1)), push = 16000 / (d * d * d);
+                fx += dx * push;
+                fy += dy * push;
+                fz += dz * push;
+              }
             }
           }
         }
-        s.near.forEach((n, rank) => {
-          const pull = 0.06 / (1 + 0.5 * rank);
-          fx += (n.song.x - s.x) * pull;
-          fy += (n.song.y - s.y) * pull;
+        (s.near || []).forEach((n, rank) => {
+          if (!n.song.placed) return;
+          const p = 0.06 / (1 + 0.5 * rank);
+          fx += (n.song.x - s.x) * p;
+          fy += (n.song.y - s.y) * p;
+          fz += (n.song.z - s.z) * p;
         });
-        const a = this._anchor(s.genre), pull = this.options.genrePull > 0 ? this.options.genrePull : 0.002;
-        fx += (a.x - s.x) * pull;   // with genrePull 0, a faint pull to the middle keeps the map together
-        fy += (a.y - s.y) * pull;
-        const len = Math.hypot(fx, fy);
-        if (len > maxStep) { fx *= maxStep / len; fy *= maxStep / len; }
+        const t = s._t || this._target(s);
+        fx += (t[0] - s.x) * pull;
+        fy += (t[1] - s.y) * pull;
+        fz += (t[2] - s.z) * pull;
+        const len = Math.hypot(fx, fy, fz);
+        if (len > maxStep) { fx *= maxStep / len; fy *= maxStep / len; fz *= maxStep / len; }
         s.x += fx;
         s.y += fy;
+        s.z += fz;
       }
     }
 
-    // A new song lands next to its closest songs; the rest of the map stays put.
+    // A new song lands next to its closest songs, a little toward its place on the axes; the rest stays put.
     _place(song) {
-      const a = this._anchor(song.genre), r = rand(song.id);
-      let x = 0, y = 0, total = 0;
-      song.near.slice(0, 4).forEach((n, rank) => {
+      const t = this._target(song), r = rand(song.id);
+      let x = 0, y = 0, z = 0, total = 0;
+      song.near.filter(n => n.song.placed).slice(0, 4).forEach((n, rank) => {
         const w = 1 / (1 + rank);
         x += n.song.x * w;
         y += n.song.y * w;
+        z += n.song.z * w;
         total += w;
       });
-      if (total) { x /= total; y /= total; } else { x = a.x; y = a.y; }
-      const g = this.options.genrePull > 0 && total ? 0.25 : 0;
-      song.x = (1 - g) * x + g * a.x + (r() - 0.5) * 30;
-      song.y = (1 - g) * y + g * a.y + (r() - 0.5) * 30;
+      if (total) { x /= total; y /= total; z /= total; } else [x, y, z] = t;
+      song.x = 0.8 * x + 0.2 * t[0] + (r() - 0.5) * 30;
+      song.y = 0.8 * y + 0.2 * t[1] + (r() - 0.5) * 30;
+      song.z = 0.8 * z + 0.2 * t[2] + (r() - 0.5) * 30;
       for (let k = 0; k < 60; k++) this._relax([song], 0.3 * (1 - k / 60));
       song.placed = true;
     }
 
+    // ---------- drawing the map ----------
+
     // options: { target, area: {x, y, w, h}, highlight, hide, labels: 'auto' | true | false,
     //            unnamed (songs whose names the screen shows itself), lineColor, linkColor,
     //            highlightColor, textColor, nodeStroke }
-    // Lines and dots go straight to the canvas in a few paths, so thousands of songs draw quickly.
+    // Far songs are drawn first, smaller and fainter. Lines to the closest songs show once few
+    // enough songs are on screen. Dots go straight to the canvas in a few paths, so thousands draw quickly.
     drawMap(options = {}) {
       const g = options.target || window, ctx = g.drawingContext;
       const area = options.area || { x: 0, y: 0, w: g.width, h: g.height };
       this._area = area;
       if (!this._fitted) this.fit(true);
       if (this._goal) {
-        for (const k of ['x', 'y', 'zoom']) this.view[k] += (this._goal[k] - this.view[k]) * 0.12;
-        if (Math.abs(this._goal.zoom - this.view.zoom) < 0.001 && Math.hypot(this._goal.x - this.view.x, this._goal.y - this.view.y) < 0.5) this._goal = null;
+        for (const k of ['x', 'y', 'z', 'zoom']) this.view[k] += (this._goal[k] - this.view[k]) * 0.12;
+        const near = Math.hypot(this._goal.x - this.view.x, this._goal.y - this.view.y, this._goal.z - this.view.z);
+        if (Math.abs(this._goal.zoom - this.view.zoom) < 0.001 && near < 0.5) this._goal = null;
       }
       const now = performance.now() / 1000;
       const hide = setOf(options.hide), glow = setOf(options.highlight), unnamed = setOf(options.unnamed);
-      const pos = new Array(this.songs.length);
-      let onScreen = 0;
+      const pos = new Array(this.songs.length), order = [];
       for (const s of this.songs) {
-        if (hide.has(s)) continue;
+        if (hide.has(s) || !s.placed) continue;
         const p = this._screen(s, now);
+        if (!p) continue;
         p.in = p.x > area.x - 20 && p.x < area.x + area.w + 20 && p.y > area.y - 20 && p.y < area.y + area.h + 20;
-        onScreen += p.in;
         pos[s._i] = p;
+        if (p.in) order.push(s);
       }
+      order.sort((a, b) => pos[b._i].depth - pos[a._i].depth);   // far first
+      const onScreen = order.length;
       const hover = this.songAt(options.mouseX ?? window.mouseX, options.mouseY ?? window.mouseY);
 
       g.push();
@@ -730,22 +755,23 @@
       ctx.rect(area.x, area.y, area.w, area.h);
       ctx.clip();
 
-      const drawn = new Set(), n = this.songs.length;
-      ctx.beginPath();
-      for (const s of this.songs) {
-        const a = pos[s._i];
-        if (!a) continue;
-        for (const near of s.near.slice(0, this.options.lines)) {
-          const b = pos[near.song._i], pair = Math.min(s._i, near.song._i) * n + Math.max(s._i, near.song._i);
-          if (!b || (!a.in && !b.in) || drawn.has(pair)) continue;
-          drawn.add(pair);
-          ctx.moveTo(a.x, a.y);
-          ctx.lineTo(b.x, b.y);
+      if (this.options.lines && onScreen <= 400) {   // far in: lines to each song's closest songs
+        const drawn = new Set(), n = this.songs.length;
+        ctx.beginPath();
+        for (const s of order) {
+          const a = pos[s._i];
+          for (const near of (s.near || []).slice(0, this.options.lines)) {
+            const b = pos[near.song._i], pair = Math.min(s._i, near.song._i) * n + Math.max(s._i, near.song._i);
+            if (!b || drawn.has(pair)) continue;
+            drawn.add(pair);
+            ctx.moveTo(a.x, a.y);
+            ctx.lineTo(b.x, b.y);
+          }
         }
+        ctx.lineWidth = 1;
+        ctx.strokeStyle = css(g, options.lineColor || 'rgba(130, 120, 180, 0.35)');
+        ctx.stroke();
       }
-      ctx.lineWidth = 1;
-      ctx.strokeStyle = css(g, options.lineColor || 'rgba(130, 120, 180, 0.35)');
-      ctx.stroke();
 
       ctx.beginPath();
       for (const l of this.links) {
@@ -758,30 +784,33 @@
       ctx.strokeStyle = css(g, options.linkColor || 'rgba(242, 184, 75, 0.9)');
       ctx.stroke();
 
-      const byColor = new Map();
-      for (const s of this.songs) {
-        const p = pos[s._i];
-        if (!p || !p.in) continue;
-        const c = this.genreColor(s.genre);
-        if (!byColor.has(c)) byColor.set(c, []);
-        byColor.get(c).push(s);
-      }
-      const edge = css(g, options.nodeStroke ?? 255);
-      for (const [color, list] of byColor) {
-        ctx.beginPath();
-        let width = 2;
-        for (const s of list) {
-          const p = pos[s._i], r = this._radius(s);
-          width = Math.min(2, r * 0.4);
-          ctx.moveTo(p.x + r, p.y);
-          ctx.arc(p.x, p.y, r, 0, Math.PI * 2);
+      const layers = 6, edge = css(g, options.nodeStroke ?? 255);
+      for (let L = 0; L < layers; L++) {   // back to front; the back ones fainter
+        const from = Math.floor((L * onScreen) / layers), to = Math.floor(((L + 1) * onScreen) / layers);
+        const byColor = new Map();
+        for (let i = from; i < to; i++) {
+          const s = order[i], c = this.genreColor(s.genre);
+          if (!byColor.has(c)) byColor.set(c, []);
+          byColor.get(c).push(s);
         }
-        ctx.fillStyle = color;
-        ctx.fill();
-        ctx.lineWidth = width;
-        ctx.strokeStyle = edge;
-        ctx.stroke();
+        ctx.globalAlpha = 0.3 + (0.7 * (L + 1)) / layers;
+        for (const [color, list] of byColor) {
+          ctx.beginPath();
+          let width = 2;
+          for (const s of list) {
+            const p = pos[s._i], r = this._radius(s) * p.f;
+            width = Math.min(2, r * 0.4);
+            ctx.moveTo(p.x + r, p.y);
+            ctx.arc(p.x, p.y, r, 0, Math.PI * 2);
+          }
+          ctx.fillStyle = color;
+          ctx.fill();
+          ctx.lineWidth = width;
+          ctx.strokeStyle = edge;
+          ctx.stroke();
+        }
       }
+      ctx.globalAlpha = 1;
 
       g.noFill();
       g.stroke(options.highlightColor || '#f2b84b');
@@ -789,78 +818,88 @@
       for (const s of glow) {
         const p = s && pos[s._i];
         if (!p) continue;
-        g.circle(p.x, p.y, (this._radius(s) + 7) * 2 * (1 + 0.2 * Math.sin(now * 4)));
+        g.circle(p.x, p.y, (this._radius(s) * p.f + 7) * 2 * (1 + 0.2 * Math.sin(now * 4)));
       }
 
       // names: highlighted and hovered songs always; the rest once few enough songs are on screen
       const labels = options.labels ?? 'auto';
-      const named = this.songs.filter(s => {
-        const p = pos[s._i];
-        if (!p || !p.in || unnamed.has(s)) return false;
+      const named = order.filter(s => {
+        if (unnamed.has(s)) return false;
         if (glow.has(s) || s === hover) return true;
         return labels === true || (labels === 'auto' && onScreen <= 120);
-      }).slice(0, 300);
+      }).slice(-300);
       g.noStroke();
       g.fill(options.textColor ?? 60);
       g.textAlign('left', 'center');
       g.textSize(12);
       for (const s of named) {
         const p = pos[s._i], full = (glow.has(s) || s === hover) && s.artist;
-        g.text(full ? `${s.title} · ${s.artist}` : s.title, p.x + this._radius(s) + 5, p.y);
+        g.text(full ? `${s.title} · ${s.artist}` : s.title, p.x + this._radius(s) * p.f + 5, p.y);
       }
 
       ctx.restore();
       g.pop();
     }
 
-    songAt(x, y, slack = 5) {   // slack: how far off a dot still counts (more for fingers)
+    // The front-most song under (x, y). slack: how far off a dot still counts (more for fingers).
+    songAt(x, y, slack = 5) {
       const a = this._area;
       if (!a || x === undefined || x < a.x || y < a.y || x > a.x + a.w || y > a.y + a.h) return null;
       const now = performance.now() / 1000;
-      let best = null, bestD = Infinity;
+      let best = null, bestDepth = Infinity;
       for (const s of this.songs) {
-        const p = this._screen(s, now), d = Math.hypot(p.x - x, p.y - y);
-        if (d < this._radius(s) + slack && d < bestD) { best = s; bestD = d; }
+        if (!s.placed) continue;
+        const p = this._screen(s, now);
+        if (!p) continue;
+        const d = Math.hypot(p.x - x, p.y - y);
+        if (d < this._radius(s) * p.f + slack && p.depth < bestDepth) { best = s; bestDepth = p.depth; }
       }
       return best;
     }
 
+    // { x, y } on screen, with depth (larger: further) and f (how much nearer songs are enlarged)
     screenPos(song) {
       const s = this._song(song);
-      return s ? this._screen(s, performance.now() / 1000) : null;
+      return s && s.placed ? this._screen(s, performance.now() / 1000) : null;
     }
 
+    // Shows every song. The camera keeps its angle.
     fit(instant = false) {
-      const a = this._area;
-      if (!a || !this.songs.length) { this._fitted = false; return; }
-      const xs = this.songs.map(s => s.x), ys = this.songs.map(s => s.y);
-      const x0 = Math.min(...xs), x1 = Math.max(...xs), y0 = Math.min(...ys), y1 = Math.max(...ys);
-      const goal = {
-        x: (x0 + x1) / 2, y: (y0 + y1) / 2,
-        zoom: Math.min(a.w / (x1 - x0 + 120), a.h / (y1 - y0 + 120)),
-      };
-      if (instant) { this.view = goal; this._goal = null; } else this._goal = goal;
+      const a = this._area, list = this.songs.filter(s => s.placed);
+      if (!a || !list.length) { this._fitted = false; return; }
+      const c = ['x', 'y', 'z'].map(k => list.reduce((t, s) => t + s[k], 0) / list.length);
+      const far = list.map(s => Math.hypot(s.x - c[0], s.y - c[1], s.z - c[2])).sort((p, q) => p - q);
+      const radius = far[Math.floor(far.length * 0.95)] || 100;
+      this._eye = 3 * radius;   // how far the eye is from the middle: the strength of the perspective
+      const goal = { x: c[0], y: c[1], z: c[2], zoom: Math.min(a.w, a.h) / (1.9 * radius) };
+      if (instant) { Object.assign(this.view, goal); this._goal = null; } else this._goal = goal;
       this.home = goal;   // the whole map: screens compare view.zoom with home.zoom
       this._fitted = true;
     }
 
     focus(song, zoom = 2.5) {
       const s = this._song(song);
-      if (s) this._goal = { x: s.x, y: s.y, zoom };
+      if (s && s.placed) this._goal = { x: s.x, y: s.y, z: s.z, zoom };
     }
 
-    zoomAt(x, y, factor) {
-      const a = this._area;
-      if (!a) return;
-      const cx = a.x + a.w / 2, cy = a.y + a.h / 2, z = clamp(this.view.zoom * factor, 0.05, 20);
-      const mx = this.view.x + (x - cx) / this.view.zoom, my = this.view.y + (y - cy) / this.view.zoom;
-      this.view = { x: mx - (x - cx) / z, y: my - (y - cy) / z, zoom: z };
-      this._goal = null;
+    zoomAt(x, y, factor) {   // zooms on the middle of the map (x, y are kept for the old call)
+      this.view.zoom = clamp(this.view.zoom * factor, 0.02, 20);
+      if (this._goal) this._goal.zoom = this.view.zoom;
     }
 
+    // Turns the map: dx around the up axis, dy tilting it (in pixels dragged).
+    rotateBy(dx, dy) {
+      this.view.yaw += dx * 0.006;
+      this.view.pitch = clamp(this.view.pitch + dy * 0.006, -1.45, 1.45);
+    }
+
+    // Moves the map with the mouse, in the plane of the screen.
     panBy(dx, dy) {
-      this.view.x -= dx / this.view.zoom;
-      this.view.y -= dy / this.view.zoom;
+      const v = this.view, cy = Math.cos(v.yaw), sy = Math.sin(v.yaw), cp = Math.cos(v.pitch), sp = Math.sin(v.pitch);
+      const x1 = -dx / v.zoom, y2 = dy / v.zoom, z1 = -sp * y2;
+      v.x += cy * x1 - sy * z1;
+      v.y += cp * y2;
+      v.z += sy * x1 + cy * z1;
       this._goal = null;
     }
 
@@ -875,14 +914,25 @@
       return (6 + 1.5 * Math.min(s.comments.length, 4)) * clamp(Math.sqrt(this.view.zoom), 0.35, 1.6);
     }
 
+    // A point of the map on screen: turned by yaw and pitch, nearer points enlarged. null: behind the eye.
+    _project(x, y, z) {
+      const a = this._area || { x: 0, y: 0, w: window.width || 0, h: window.height || 0 }, v = this.view;
+      const dx = x - v.x, dy = y - v.y, dz = z - v.z;
+      const cy = Math.cos(v.yaw), sy = Math.sin(v.yaw), cp = Math.cos(v.pitch), sp = Math.sin(v.pitch);
+      const x1 = dx * cy + dz * sy, z1 = -dx * sy + dz * cy;
+      const y2 = dy * cp - z1 * sp, depth = dy * sp + z1 * cp;
+      const eye = this._eye || 3000;
+      if (eye + depth < eye * 0.15) return null;
+      const f = eye / (eye + depth);
+      return { x: a.x + a.w / 2 + x1 * v.zoom * f, y: a.y + a.h / 2 - y2 * v.zoom * f, depth, f };
+    }
+
     _screen(s, now) {
-      const a = this._area || { x: 0, y: 0, w: window.width || 0, h: window.height || 0 };
-      const fx = this.options.float ? 3 * Math.sin(now * 0.7 + s._phase[0]) : 0;
-      const fy = this.options.float ? 3 * Math.sin(now * 0.6 + s._phase[1]) : 0;
-      return {
-        x: a.x + a.w / 2 + (s.x - this.view.x) * this.view.zoom + fx,
-        y: a.y + a.h / 2 + (s.y - this.view.y) * this.view.zoom + fy,
-      };
+      const p = this._project(s.x, s.y, s.z);
+      if (!p || !this.options.float) return p;
+      p.x += 3 * Math.sin(now * 0.7 + s._phase[0]);
+      p.y += 3 * Math.sin(now * 0.6 + s._phase[1]);
+      return p;
     }
 
     // ---------- keeping visitors' songs ----------
@@ -1030,6 +1080,60 @@
   }
   function clamp(x, lo, hi) { return Math.min(hi, Math.max(lo, x)); }
   function mean(list, f) { return list.reduce((t, x) => t + f(x), 0) / list.length; }
+
+  // Pearson correlation of f and g over the items where both are numbers (0 when it cannot be told).
+  function correlation(list, f, g) {
+    const pairs = list.map(x => [f(x), g(x)]).filter(([a, b]) => Number.isFinite(a) && Number.isFinite(b));
+    if (pairs.length < 3) return 0;
+    const ma = mean(pairs, p => p[0]), mb = mean(pairs, p => p[1]);
+    let ab = 0, aa = 0, bb = 0;
+    for (const [a, b] of pairs) { ab += (a - ma) * (b - mb); aa += (a - ma) ** 2; bb += (b - mb) ** 2; }
+    return aa && bb ? ab / Math.sqrt(aa * bb) : 0;
+  }
+
+  // The three main directions of the songs' vectors (principal components, by repeated
+  // multiplication), turned into a projection: place on axis i = dot(vec, w[i]) - c[i], spread `size`.
+  // Each direction is flipped so it rises with whichever of energy and valence it follows more.
+  function frameOf(songs, size) {
+    const n = songs.length, d = songs[0].vec.length, k = 3, r = rand('axes');
+    const m = new Float32Array(d);
+    for (const s of songs) for (let j = 0; j < d; j++) m[j] += s.vec[j] / n;
+    const X = songs.map(s => Float32Array.from(s.vec, (x, j) => x - m[j]));
+    let Q = Array.from({ length: k }, () => Float32Array.from({ length: d }, () => r() - 0.5));
+    const proj = Array.from({ length: k }, () => new Float32Array(n));
+    for (let it = 0; it < 40; it++) {
+      orthonormal(Q);
+      for (let a = 0; a < k; a++) for (let i = 0; i < n; i++) proj[a][i] = dot(X[i], Q[a]);
+      Q = proj.map(p => {
+        const z = new Float32Array(d);
+        for (let i = 0; i < n; i++) { const x = X[i], y = p[i]; for (let j = 0; j < d; j++) z[j] += x[j] * y; }
+        return z;
+      });
+    }
+    orthonormal(Q);
+    const w = [], c = [];
+    Q.forEach((q, a) => {
+      const p = X.map(x => dot(x, q)), sd = Math.sqrt(mean(p, x => x * x)) || 1;
+      const e = correlation(songs.map((s, i) => [p[i], s]), x => x[0], x => x[1].stats.energy);
+      const v = correlation(songs.map((s, i) => [p[i], s]), x => x[0], x => x[1].stats.valence);
+      const flip = (Math.abs(e) >= Math.abs(v) ? e : v) < 0 ? -1 : 1;
+      const wa = Float32Array.from(q, x => (x * flip * size) / sd);
+      w.push(wa);
+      c.push(dot(m, wa));
+    });
+    return { w, c };
+  }
+
+  function orthonormal(Q) {   // Gram-Schmidt, in place
+    for (let a = 0; a < Q.length; a++) {
+      for (let b = 0; b < a; b++) {
+        const t = dot(Q[a], Q[b]);
+        for (let j = 0; j < Q[a].length; j++) Q[a][j] -= t * Q[b][j];
+      }
+      const len = Math.sqrt(dot(Q[a], Q[a])) || 1;
+      for (let j = 0; j < Q[a].length; j++) Q[a][j] /= len;
+    }
+  }
   function median(xs) {
     const v = [...xs].sort((a, b) => a - b);
     return v.length ? v[v.length >> 1] : 0;

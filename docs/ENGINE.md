@@ -19,9 +19,9 @@ Every song in `index.json` can be used at once. Visitors' sentences need the lan
 
 ## How it works
 
-Every song becomes a vector (a list of 384 numbers) made from its description, visitors' comments and tags. A small multilingual language model running in the browser (multilingual-e5-small) does this, so a visitor's sentence is placed in 20–70 ms. Songs whose vectors point the same way are similar. Recommendations are the most similar songs. The map puts similar songs next to each other and, gently, gathers each genre in its own area. The engine makes no paid calls.
+Every song becomes a vector (a list of 384 numbers) made from its description, visitors' comments and tags. A small multilingual language model running in the browser (multilingual-e5-small) does this, so a visitor's sentence is placed in 20–70 ms. Songs whose vectors point the same way are similar. Recommendations are the most similar songs. The map is 3D and puts similar songs near each other. The engine makes no paid calls.
 
-A map squeezed from 384 numbers has no fixed directions, so the engine turns it until energy (from songs.csv) rises from left to right, and reads which tags are most typical of each edge: `music.axes`. How much of the songs' energy left to right explains is `music.axes.x.fit`: 0.74 with the 2,700 Korean songs alone, 0.12 with the international songs, where genre shapes the map more. The map screen adds 잔잔한 / 신나는 to the edge labels only from 0.4.
+The map's three axes are the three main directions of all the songs' vectors (principal components): the directions in which songs differ most. With the current songs the first follows energy (correlation 0.81 with songs.csv's energy), the second brightness (0.70 with valence), and the third runs from band songs (#반항 #라이브) to stage pop (#자신감 #무대). Each song starts at its place on these axes, then is pulled toward its 6 most similar songs, so neighbours on the map are similar songs while the axes keep their meaning. `music.axes` gives each axis's typical tags at both ends and how it goes with energy and valence; the map screen names the ends 잔잔한 / 신나는 or 어두운 / 밝은 when that is above 0.5.
 
 Reading thousands of songs and laying out the map takes a minute and a half, so it is done ahead of time: a build step saves the vectors, places and neighbours of every song as `data/index.json` (the *Rebuild map* button on `tools/index.html`). The machine reads only what is new (visitors, and songs added or changed since the index was built) and places those next to their closest songs. Rebuild the index after changing songs.csv.
 
@@ -103,7 +103,7 @@ Options: `count` (5), `serendipity` (0 to 1, default 0.3: 0 = only the closest s
 
 ## The map
 
-**`music.drawMap(options)`** draws every song: similar songs close together, lines to each song's closest songs, and gold guestbook lines. Call it in `draw()`. It does not draw a background.
+**`music.drawMap(options)`** draws every song in 3D: far songs smaller and fainter, gold guestbook lines, and (zoomed far in) lines to each song's closest songs. Call it in `draw()`. It does not draw a background.
 
 | Option | |
 | --- | --- |
@@ -120,11 +120,13 @@ Camera and mouse:
 | | |
 | --- | --- |
 | `music.songAt(mouseX, mouseY, slack)` | the song under the mouse, or `null`; `slack`: how many pixels off a dot still count (5; more for fingers) |
-| `music.screenPos(song)` | `{ x, y }` on screen, for popups and fly-in animations |
-| `music.zoomAt(x, y, factor)`, `music.panBy(dx, dy)` | zoom and drag |
-| `music.fit()`, `music.focus(song, zoom)` | show everything, or glide to a song; `music.home` is the whole-map view, `music.view` the current one |
+| `music.screenPos(song)` | `{ x, y, depth, f }` on screen (`f`: how much nearness enlarges it), for popups and fly-in animations; `null` behind the eye |
+| `music.rotateBy(dx, dy)` | turns the map (pixels dragged): `dx` around the up axis, `dy` tilting |
+| `music.zoomAt(x, y, factor)`, `music.panBy(dx, dy)` | zoom; move in the plane of the screen |
+| `music.fit()`, `music.focus(song, zoom)` | show everything, or glide to a song; `music.home` is the whole-map view, `music.view` the current one `{ x, y, z, zoom, yaw, pitch }` |
 | `music.regions()` | where each genre sits on screen: `[{ genre, x, y, count }]` |
-| `music.axes` | `{ x: { left, right, stat: 'energy', fit }, y: { top, bottom } }`: the tags typical of each edge |
+| `music.axes` | `[{ low, high, energy, valence }]` for x, y, z: the tags typical of each end, and the correlation with energy and valence |
+| `music.axisEnds()` | both ends of each axis on screen, drawn through the point the camera looks at, for labels |
 | `music.genreColor(genre)` | the genre's color |
 
 ## Saving visitors
@@ -140,10 +142,11 @@ Camera and mouse:
 new MusicEngine(data, {
   index: null,         // data/index.json
   visitors: null,      // earlier visitors (data/visitors.json)
-  genrePull: 0.02,     // 0: place songs by similarity only, no genre areas
-  lines: 3,            // lines from each song to its closest songs (0: none)
+  mapSize: 700,        // the map's spread along each axis
+  axisPull: 0.005,     // how strongly songs keep to their place on the axes, against similar songs' pull
+  lines: 3,            // lines from each song to its closest songs, zoomed far in (0: none)
   colors: { '발라드': '#5fbf8f' },   // or a list, in genre order
-  genres: ['댄스/POP', '발라드', '힙합/R&B', '밴드/록', '인디/포크'],   // order around the map and of colors
+  genres: ['댄스/POP', '발라드', '힙합/R&B', '밴드/록', '인디/포크'],   // order of colors
   float: true,         // songs drift gently
   online: true,        // suggest() searches iTunes
   model: 'Xenova/multilingual-e5-small',   // false: no download, word matching only
