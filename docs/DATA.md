@@ -1,6 +1,6 @@
 # Song data
 
-`data/songs.csv` holds every song, one row each: about 2,700 well-known Korean songs (so the map has enough songs for neighbourhoods to form) and the team's own picks. Keep the first row (the column names) as it is.
+`data/songs.csv` holds every song, one row each: about 2,700 well-known Korean songs (so the map has enough songs for neighbourhoods to form), about 6,400 international songs, and the team's own picks. Keep the first row (the column names) as it is.
 
 | Column | |
 | --- | --- |
@@ -37,6 +37,8 @@ The AI does not know every song well, especially smaller indie songs. Read the d
 
 ## Adding many songs at once (optional)
 
-`python3 tools/make_catalog.py` asks gpt-5.4-mini for lists of hits (each year from 1990 to 2025, and the best-known songs of each genre), skips songs already in songs.csv, labels the new ones and adds only those the model knows. It never changes existing rows. Your own list request works too: `--ask "한국 크리스마스 노래 50곡"`. Check with `--dry-run` first: lists can bring in songs that are not Korean. It needs Python 3 and an OpenAI key in `secrets.env` next to the repo folder (`OPENAI_API_KEY=sk-...`). Then press *Rebuild map*.
+`python3 tools/make_catalog.py` asks gpt-5.4-mini for lists of hits (each year from 1990 to 2025, and the best-known songs of each genre), skips songs already in songs.csv, labels the new ones and adds only those the model knows. It never changes existing rows. Your own list request works too: `--ask "한국 크리스마스 노래 50곡"`. A CSV of titles and artists (`title,artist` or `제목,가수`) works with `--file`: the model labels the songs it knows and leaves out the rest. Check with `--dry-run` first: lists can bring in songs that are not Korean. It needs Python 3 and an OpenAI key in `secrets.env` next to the repo folder (`OPENAI_API_KEY=sk-...`). Then press *Rebuild map*.
 
 The first 2,700 songs (2026-12-07) came from Wikidata (Korean songs and singles found in at least two Wikipedia languages) and gpt-5.4-mini lists, labelled the same way; 628 songs the model did not know were left out. It cost about $1.25.
+
+6,425 international songs (2026-12-09) came from `data/international-tracks-20000.csv` (20,000 tracks from MusicBrainz, with their sources in `international-tracks-sources.csv`): `python3 tools/make_catalog.py --file data/international-tracks-20000.csv --by musicbrainz`. Version notes such as (live) or - Remastered were dropped from titles, and the 13,323 tracks the model did not know were left out. It cost about $4.30.

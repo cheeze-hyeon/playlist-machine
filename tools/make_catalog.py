@@ -9,6 +9,8 @@ rows already in songs.csv are never changed. Afterwards press Rebuild map on too
     python3 tools/make_catalog.py --lists genres more      some of them
     python3 tools/make_catalog.py --ask "한국 크리스마스 노래 50곡"
     python3 tools/make_catalog.py --dry-run                show what would be added
+    python3 tools/make_catalog.py --file data/international-tracks-20000.csv --by musicbrainz
+                                                           label a list of title, artist (or 제목, 가수)
 
 Needs Python 3 and an OpenAI key in OPENAI_API_KEY, .env (repo root, ignored by git) or
 ../secrets.env next to the repo. A full run costs about a dollar.
@@ -48,7 +50,7 @@ LISTS = {
     ],
 }
 LIST_PROMPT = '{ask}을 한 줄에 하나씩 "제목|가수|연도" 형식으로만 적어 줘. 실제로 있는 노래만, 다른 말은 쓰지 마.'
-LABEL_PROMPT = """한국 노래 목록이야. 각 줄은 번호|제목|가수|연도.
+LABEL_PROMPT = """노래 목록이야. 각 줄은 번호|제목|가수|연도 (연도는 비어 있을 수 있어).
 노래마다 아래 형식의 XML 한 줄로만 답해. 다른 말은 쓰지 마.
 <s i="번호" k="1"><g>장르</g><t>태그,태그,태그</t><d>설명</d><e>0.5</e><v>0.5</v></s>
 - k: 이 노래를 알면 1. 잘 모르면 0으로 하고 나머지는 비워 둬. 지어내지 마.
@@ -58,6 +60,10 @@ LABEL_PROMPT = """한국 노래 목록이야. 각 줄은 번호|제목|가수|�
 - e: 에너지 0(잔잔)~1(강렬), v: 밝기 0(슬픔)~1(밝음), 소수 한 자리
 노래:
 """
+VERSION = re.compile(r'\s*[\(\[][^\)\]]*\b(version|mix|remix|remaster(ed)?|live|edit|demo|mono|stereo|acoustic|'
+                     r'single|radio|extended|bonus|take|session|original)\b[^\)\]]*[\)\]]'
+                     r'|\s+-\s+.*\b(remaster(ed)?|live|version|mix|edit|mono|stereo)\b.*$', re.I)
+NOT_SONGS = re.compile(r'rehearsal|interview|commentary|karaoke|instrumental|spoken|skit', re.I)
 SONG = re.compile(r'<s\s+i="(\d+)"\s+k="([01])"\s*>(.*?)</s>', re.S)
 
 
@@ -107,6 +113,16 @@ def song_list(key, model, ask):
     return songs, usage
 
 
+def from_file(path):
+    """Title and artist from a CSV of title, artist (or 제목, 가수); version notes like (live) dropped."""
+    with open(path, encoding='utf-8-sig', newline='') as f:
+        for row in csv.DictReader(f):
+            title = (row.get('title') or row.get('제목') or '').strip()
+            artist = (row.get('artist') or row.get('가수') or '').strip()
+            if title and artist and not NOT_SONGS.search(title):
+                yield {'title': VERSION.sub('', title).strip() or title, 'artist': artist, 'year': (row.get('year') or '').strip()}
+
+
 def label(key, model, rows):
     """Fills the labels of the rows the model knows; returns those rows."""
     listing = '\n'.join(f"{i}|{r['title']}|{r['artist']}|{r['year']}" for i, r in enumerate(rows))
@@ -136,6 +152,9 @@ def main():
     parser.add_argument('--ask', action='append', help='your own list request, e.g. "한국 캐럴 50곡"')
     parser.add_argument('--model', default='gpt-5.4-mini')   # 2026-12: $0.75 / $4.50 per 1M tokens in / out
     parser.add_argument('--dry-run', action='store_true', help='show the new songs, do not save')
+    parser.add_argument('--file', help='label the songs in this CSV instead of asking for lists')
+    parser.add_argument('--by', default='', help="the 'by' column of the new rows (default: ai-list, or the file's name)")
+    parser.add_argument('--limit', type=int, help='only the first N new songs (to try it)')
     args = parser.parse_args()
 
     with open(SONGS, encoding='utf-8-sig', newline='') as f:
@@ -149,27 +168,42 @@ def main():
             title, _, artist = r['alt_name'].partition(' · ')
             seen.add(squash(title) + '|' + squash(artist))
 
-    key, asks = load_key(), args.ask or [a for name in args.lists for a in LISTS[name]]
-    tokens = [0, 0]
-    new = []
-    with ThreadPoolExecutor(8) as pool:
-        for songs, usage in pool.map(lambda a: song_list(key, args.model, a), asks):
-            tokens[0] += usage.get('prompt_tokens', 0)
-            tokens[1] += usage.get('completion_tokens', 0)
-            for s in songs:
-                k = squash(s['title']) + '|' + squash(s['artist'])
-                if squash(s['title']) and k not in seen:
-                    seen.add(k)
-                    new.append({**{c: '' for c in columns}, **s, 'by': 'ai-list'})
-    print(f'{len(new)} songs not in songs.csv yet; labelling them')
+    key, tokens, new = load_key(), [0, 0], []
+
+    def keep(songs, by):
+        for s in songs:
+            k = squash(s['title']) + '|' + squash(s['artist'])
+            if squash(s['title']) and k not in seen:
+                seen.add(k)
+                new.append({**{c: '' for c in columns}, **s, 'by': by})
+
+    if args.file:
+        keep(from_file(args.file), args.by or Path(args.file).stem)
+    else:
+        asks = args.ask or [a for name in args.lists for a in LISTS[name]]
+        with ThreadPoolExecutor(8) as pool:
+            for songs, usage in pool.map(lambda a: song_list(key, args.model, a), asks):
+                tokens[0] += usage.get('prompt_tokens', 0)
+                tokens[1] += usage.get('completion_tokens', 0)
+                keep(songs, args.by or 'ai-list')
+    new = new[:args.limit] if args.limit else new
+    print(f'{len(new)} songs not in songs.csv yet; labelling them', flush=True)
+
+    def try_label(batch):
+        try:
+            return label(key, args.model, batch)
+        except Exception as err:   # one failed request should not lose the rest
+            print(f'  a batch of {len(batch)} failed: {err}', flush=True)
+            return [], {}
 
     batches = [new[i:i + 150] for i in range(0, len(new), 150)]
     added = []
-    with ThreadPoolExecutor(6) as pool:
-        for known, usage in pool.map(lambda b: label(key, args.model, b), batches):
+    with ThreadPoolExecutor(12) as pool:
+        for n, (known, usage) in enumerate(pool.map(try_label, batches), 1):
             tokens[0] += usage.get('prompt_tokens', 0)
             tokens[1] += usage.get('completion_tokens', 0)
             added += known
+            print(f'  {n}/{len(batches)} batches, {len(added)} known so far', flush=True)
     print(f'{len(added)} known to the model, {len(new) - len(added)} left out; '
           f'cost about ${(tokens[0] * 0.75 + tokens[1] * 4.5) / 1e6:.2f}')
 
