@@ -21,6 +21,8 @@ Every song in `index.json` can be used at once. Visitors' sentences need the lan
 
 Every song becomes a vector (a list of 384 numbers) made from its description, visitors' comments and tags. A small multilingual language model running in the browser (multilingual-e5-small) does this, so a visitor's sentence is placed in 20–70 ms. Songs whose vectors point the same way are similar. Recommendations are the most similar songs. The map puts similar songs next to each other and, gently, gathers each genre in its own area. The engine makes no paid calls.
 
+A map squeezed from 384 numbers has no fixed directions, so the engine turns it until energy (from songs.csv) rises from left to right, and reads which tags are most typical of each edge: `music.axes`. How much of the songs' energy left to right explains is `music.axes.x.fit`: 0.74 with the 2,700 Korean songs alone, 0.12 with the international songs, where genre shapes the map more. The map screen adds 잔잔한 / 신나는 to the edge labels only from 0.4.
+
 Reading thousands of songs and laying out the map takes a minute and a half, so it is done ahead of time: a build step saves the vectors, places and neighbours of every song as `data/index.json` (the *Rebuild map* button on `tools/index.html`). The machine reads only what is new (visitors, and songs added or changed since the index was built) and places those next to their closest songs. Rebuild the index after changing songs.csv.
 
 Without an index, the machine reads and lays out every song itself, which is fine for a few hundred songs.
@@ -97,6 +99,8 @@ Options: `count` (5), `serendipity` (0 to 1, default 0.3: 0 = only the closest s
 
 `why` is a short Korean reason, such as `#청량 태그가 같아요`, `분위기가 가장 비슷한 곡이에요`, or `다른 장르에서 골라 봤어요`. Use `similarity`, `sharedTags` and `sameGenre` to write your own.
 
+**`music.compare(a, b)`**: how two songs relate, for showing the numbers between them: `{ similarity, rank, of, closeness, why, sharedTags, sameGenre, energy: [a, b], valence: [a, b] }`. `b` is `a`'s `rank`-th closest song of `of`; `closeness` is the same from 0 to 1 (1: the closest). Songs without energy or valence in songs.csv (visitors') get the average of their closest songs'.
+
 ## The map
 
 **`music.drawMap(options)`** draws every song: similar songs close together, lines to each song's closest songs, and gold guestbook lines. Call it in `draw()`. It does not draw a background.
@@ -108,16 +112,19 @@ Options: `count` (5), `serendipity` (0 to 1, default 0.3: 0 = only the closest s
 | `highlight` | a song or a list: a pulsing ring and its name |
 | `hide` | a song or a list (e.g. while it flies in) |
 | `labels` | `'auto'` (names when zoomed in), `true`, `false` |
+| `unnamed` | a song or a list whose names the screen shows itself (e.g. in a bubble) |
 | `lineColor`, `linkColor`, `highlightColor`, `textColor`, `nodeStroke` | any p5 color |
 
 Camera and mouse:
 
 | | |
 | --- | --- |
-| `music.songAt(mouseX, mouseY)` | the song under the mouse, or `null` |
+| `music.songAt(mouseX, mouseY, slack)` | the song under the mouse, or `null`; `slack`: how many pixels off a dot still count (5; more for fingers) |
 | `music.screenPos(song)` | `{ x, y }` on screen, for popups and fly-in animations |
 | `music.zoomAt(x, y, factor)`, `music.panBy(dx, dy)` | zoom and drag |
-| `music.fit()`, `music.focus(song, zoom)` | show everything, or glide to a song |
+| `music.fit()`, `music.focus(song, zoom)` | show everything, or glide to a song; `music.home` is the whole-map view, `music.view` the current one |
+| `music.regions()` | where each genre sits on screen: `[{ genre, x, y, count }]` |
+| `music.axes` | `{ x: { left, right, stat: 'energy', fit }, y: { top, bottom } }`: the tags typical of each edge |
 | `music.genreColor(genre)` | the genre's color |
 
 ## Saving visitors
