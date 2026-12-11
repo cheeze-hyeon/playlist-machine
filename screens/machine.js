@@ -1,4 +1,5 @@
-// screens/machine.js: #1 the machine (state 0) with the album player, and #2 the input panel (state 1).
+// screens/machine.js: #1 the machine (state 0) with the album player, and #2 the input panel (state 1),
+// where the visitor puts in a song or a sentence: the coin for the vending machine (screens/vend.js).
 
 let shelf = [];            // the nine songs in the machine window
 let shelfChangedAt = 0;
@@ -10,6 +11,9 @@ let inputOpenedAt = 0;
 let form = null;           // the text boxes of #2; everything else on #2 is drawn on the canvas
 let chosenGenres = [];
 let submitting = false;
+let inputMode = 'song';    // 'song' or 'sentence'
+let inputError = '';
+let knownTyped = null;     // the song typed in the panel, if the machine has it (asked once per change)
 
 // Where the machine is drawn: { x, y, w, h, k }, k = screen pixels per picture pixel.
 function machineBox(heightShare, cx, cy = height / 2) {
@@ -67,10 +71,9 @@ function drawMachine() {
   image(art.cloud_1, m.x - m.w * 0.5 + drift, home.y + m.h * 0.12, m.w * 0.5, m.w * 0.31);
   image(art.vending_machine, m.x, m.y, m.w, m.h);
   drawShelf(m);
-  addHitArea(m.x + m.w * 0.15, m.y + m.h * 0.25, m.w * 0.7, m.h * 0.6, openInput);
-  for (let i = 0; i < 9; i++) {   // each album: take it out and listen
+  for (let i = 0; i < 9; i++) {   // an album in the window: drag it onto the card, or tap to make a card from it
     const r = slotRect(m, i);
-    if (over(r.x, r.y, r.w, r.h) && !flyingAlbum) {
+    if (over(r.x, r.y, r.w, r.h) && !dragging) {
       push();
       noFill();
       stroke('#e97aa0');
@@ -78,50 +81,90 @@ function drawMachine() {
       rect(r.x + 2, r.y + 2, r.w - 4, r.h - 4, 10 * u);
       pop();
     }
-    addHitArea(r.x, r.y, r.w, r.h, () => takeAlbum(i, m));
+    if (shelf[i]) addDraggable(r.x, r.y, r.w, r.h, { song: shelf[i] }, () => openInput('song', shelf[i]));
   }
-
-  // the speech bubble with the instructions, the two buttons, and the player
-  const bw = landscape ? min(width - m.x - m.w - 80 * u, 520 * u) : width * 0.88;
-  const bh = bw * art.speech_bubble.height / art.speech_bubble.width;
-  const bx = landscape ? m.x + m.w + (width - m.x - m.w - bw) / 2 : (width - bw) / 2;
-  const by = landscape ? height / 2 - bh * 0.9 : home.y + m.h + 20 * u;
-  const gap = bw * 0.04, w = (bw - gap) / 2, h = bw * 0.13, y = by + bh + 24 * u;
-  // standing up there is no room for both: the player takes the bubble's place once it has an album
-  const box = landscape ? { x: bx, y: y + h + 26 * u, w: bw, h: min(150 * u, height - y - h - 50 * u) }
-    : player.queue.length || flyingAlbum ? { x: bx, y: by, w: bw, h: bh } : null;
-  if (landscape || !box) {
-    const bob = 3 * u * sin(now / 900 + 1.5);
-    image(art.speech_bubble, bx, by + bob, bw, bh);
-    push();
+  // the card: blank (tap to make one, or drop an album on it), or the visitor's card (tap to go to the machine)
+  const cw = landscape ? min(width - m.x - m.w - 120 * u, 330 * u) : min(width * 0.6, 260 * u), ch = cw * 1.32;
+  const cx = landscape ? m.x + m.w + (width - m.x - m.w) / 2 : width / 2;
+  const cy = landscape ? height * 0.45 : home.y + m.h + ch * 0.42 + 10 * u;
+  const dropHot = dragOver(cx - cw / 2 - 20, cy - ch / 2 - 20, cw + 40, ch + 40);
+  const hot = (over(cx - cw / 2, cy - ch / 2, cw, ch) && !dragging) || dropHot, bob = 6 * u * sin(now / 700);
+  push();
+  translate(cx, cy + bob);
+  rotate(0.04 * sin(now / 1300));
+  scale(hot ? 1.05 : 1);
+  noStroke();
+  fill(233, 122, 160, (dropHot ? 140 : 50) + 40 * sin(now / 300));
+  rect(-cw / 2 - 14 * u, -ch / 2 - 14 * u, cw + 28 * u, ch + 28 * u, 30 * u);   // the glow
+  stroke(INK);
+  strokeWeight(2.5);
+  fill(coin ? '#ffe3ec' : PAPER);
+  rect(-cw / 2, -ch / 2, cw, ch, 22 * u);
+  const side = cw - 32 * u, top = -ch / 2 + 16 * u;
+  if (coin && !coin.sentence) {
+    drawCover(coin, -side / 2, top, side);
+  } else if (coin) {
     noStroke();
-    fill(INK);
+    fill('#fff');
+    rect(-side / 2, top, side, side, 14 * u);
     textAlign(CENTER, CENTER);
     textFont(TITLE_FONT);
-    textSize(bw * 0.062);
-    text('노래를 입력하세요', bx + bw / 2, by + bob + bh * 0.32);
-    textFont(BODY_FONT);
-    textSize(bw * 0.04);
-    text('음악을 입력한 후 새로운 곡을 뽑으세요', bx + bw / 2, by + bob + bh * 0.53);
-    pop();
-  }
-  if (box) drawPlayer(box);
-
-  addButton('노래 넣기', bx, y, w, h, openInput, { color: TINT.pink });
-  addButton('지도 보기', bx + w + gap, y, w, h, openMap, { color: TINT.lavender });
-  const note = !music.ready ? music.status : !landscape && !box ? '자판기 속 앨범을 누르면 미리 들을 수 있어요' : '';
-  const ny = landscape ? box.y + box.h + 12 * u : y + h + 12 * u;   // under the player when it is beside the buttons
-  if (note && ny + 18 * u < height) {
-    push();
+    textSize(side * 0.3);
+    fill(PLUS);
+    text('“ ”', 0, top + side / 2);
+  } else {
+    stroke('#e2b6c6');
+    strokeWeight(2);
+    drawingContext.setLineDash([8, 7]);
+    noFill();
+    rect(-side / 2, top, side, side, 14 * u);
+    drawingContext.setLineDash([]);
     noStroke();
-    fill(INK);
-    textFont(BODY_FONT);
-    textSize(max(12, 14 * u));
-    textAlign(CENTER, TOP);
-    text(note, bx + bw / 2, ny);
-    pop();
+    fill(TINT.pink);
+    circle(0, top + side / 2, cw * 0.34);
+    stroke(INK);
+    strokeWeight(5 * u);
+    line(-cw * 0.08, top + side / 2, cw * 0.08, top + side / 2);
+    line(0, top + side / 2 - cw * 0.08, 0, top + side / 2 + cw * 0.08);
   }
-  if (flyingAlbum) drawFlyingAlbum(box);
+  pop();
+  const label = coin ? (coin.sentence ? `“${coin.title}”` : coin.title) : '내 노래 카드';
+  const sub = dropHot ? '놓으면 이 노래가 내 카드가 돼요' : coin ? (coin.sentence ? '내 문장' : coin.artist) : '눌러서 만들거나, 자판기의 앨범을 끌어 놓아요';
+  say(label, cx, cy + bob + ch / 2 - ch * 0.17, { size: cw * 0.09, title: true, align: CENTER, valign: CENTER, max: cw - 24 * u });
+  say(sub, cx, cy + bob + ch / 2 - ch * 0.08, { size: cw * 0.05, align: CENTER, valign: CENTER, color: dropHot ? PLUS : '#6b6378', max: cw - 20 * u });
+  if (coin) say('♥', cx + cw / 2 - 26 * u, cy + bob - ch / 2 + 26 * u, { size: cw * 0.1, color: PLUS, align: CENTER, valign: CENTER });
+  if (hot && !dragging) cursor('pointer');
+  buttons.push({ x: cx - cw / 2, y: cy - ch / 2, w: cw, h: ch, onClick: () => (coin ? enterMachine() : openInput('song')) });
+  addDropTarget(cx - cw / 2 - 20, cy - ch / 2 - 20, cw + 40, ch + 40, item => cardFromHome(item.song), it => !!it.song);
+  // a little hand-drawn arrow pointing at it, until there is a card; then the way in
+  if (!coin) {
+    const ay = cy - ch / 2 - 30 * u - 6 * u * abs(sin(now / 400));
+    say(landscape ? '여기서 시작해요' : '', cx, ay - 26 * u, { size: px(18, 13), title: true, align: CENTER, valign: BOTTOM });
+    drawArrowLine({ x: cx, y: ay - 22 * u }, { x: cx, y: ay + 6 * u }, INK, 3);
+  } else {
+    const bw = min(cw, px(240)), bh = px(52, 42);
+    addButton('자판기로 ▶', cx - bw / 2, cy + ch / 2 + 18 * u, bw, bh, enterMachine, { color: TINT.green, size: px(20, 15), scale: 1 + 0.03 * sin(now / 260) });
+  }
+  // the rest, small
+  const links = coin ? [['다른 카드 만들기', () => openInput('song')], ['오늘의 기록', openRecord], ['처음부터', startOver]]
+    : [['문장으로 찾기', () => openInput('sentence')], ['오늘의 기록', openRecord], ['3D 지도', openMap]];
+  const ly = coin ? min(height - 24 * u, cy + ch / 2 + 18 * u + px(52, 42) + 30 * u)
+    : landscape ? cy + ch / 2 + 46 * u : min(height - 30 * u, cy + ch / 2 + 40 * u);
+  push();
+  textFont(TITLE_FONT);
+  textSize(px(16, 13));
+  const widths = links.map(([t]) => textWidth(t) + 24 * u), total = widths.reduce((a, b) => a + b, 0);
+  pop();
+  let lx = cx - total / 2;
+  links.forEach(([t, f], i) => {
+    const w = widths[i], hot2 = over(lx, ly - 14 * u, w, 28 * u);
+    say(t, lx + w / 2, ly, { size: px(16, 13), title: true, align: CENTER, valign: CENTER, color: hot2 ? PLUS : '#55606b' });
+    if (hot2) cursor('pointer');
+    buttons.push({ x: lx, y: ly - 14 * u, w, h: 28 * u, onClick: f });
+    if (i < links.length - 1) say('·', lx + w, ly, { size: px(16, 13), align: CENTER, valign: CENTER, color: '#9aa39a' });
+    lx += w;
+  });
+  if (!music.ready) say(music.status, cx, ly + 30 * u, { size: px(12), align: CENTER, color: '#55606b' });
 }
 
 // ---------- the album player ----------
@@ -266,10 +309,20 @@ function drawPlayer(b) {
   addIconButton('next', mid + 50 * q, my, 36 * q, playerNext);
 }
 
-function openInput() {
+// The card panel. song: an album tapped in the machine, filled in already.
+function openInput(mode = inputMode, song = null) {
+  stopPreview();
   inputOpenedAt = millis();
-  chosenGenres = [];
+  inputMode = mode;
+  inputError = '';
+  chosenGenres = song ? song.genres.slice(0, 5) : [];
   goTo(1);
+  if (song && form) {
+    form.chosen = { title: song.title, artist: song.artist, genre: song.genre, cover: song.cover, preview: song.preview, song };
+    form.title.value(song.title);
+    form.artist.value(song.artist);
+  }
+  if (form && visitorName) form.name.value(visitorName);
 }
 
 // ---------- #2 ----------
@@ -302,6 +355,10 @@ function drawInput() {
   const x = p.x + pad, w = p.w - 2 * pad;
   let y = p.y + pad * 1.1;
   addIconButton('close', p.x + p.w - pad * 0.75, p.y + pad * 0.75, 40 * s, () => goTo(0));
+  const tw = (w - 60 * s) / 2;   // a song or a sentence
+  [['song', '노래로 넣기'], ['sentence', '문장으로 넣기']].forEach(([mode, name], i) => addButton(name, x + i * (tw + 8 * s), y, tw, 44 * s,
+    () => { inputMode = mode; inputError = ''; }, { color: inputMode === mode ? TINT.yellow : TINT.cream, size: 18 * s }));
+  y += 58 * s;
   const label = (str, yy) => {
     push();
     noStroke();
@@ -312,7 +369,20 @@ function drawInput() {
     text(str, x, yy);
     pop();
   };
-  label('노래 제목을 입력하세요', y);
+  // the visitor's name: later visitors see it next to their songs and sentences
+  push();
+  noStroke();
+  fill(INK);
+  textFont(TITLE_FONT);
+  textSize(21 * s);
+  textAlign(LEFT, CENTER);
+  text('닉네임', x, y + 23 * s);
+  pop();
+  const nameBox = { x: x + 88 * s, y, w: w - 88 * s, h: 46 * s };
+  drawPill(nameBox.x, y, nameBox.w, 46 * s, TINT.cream);
+  y += 60 * s;
+  if (inputMode === 'sentence') return drawSentenceInput(p, x, y, w, s, pad, label, nameBox);
+  label('좋아하는 노래 제목', y);
   y += 36 * s;
   const titleBox = { x, y, w, h: 58 * s };
   drawPill(x, y, w, 58 * s, TINT.cream);
@@ -320,36 +390,74 @@ function drawInput() {
   const artistBox = { x, y, w, h: 50 * s };
   drawPill(x, y, w, 50 * s, TINT.cream);
   y += 72 * s;
-  label('이 노래를 한두 문장으로 소개해 주세요', y);
+  label('이 노래가 좋은 이유 (다른 사람에게 보여요)', y);
   y += 36 * s;
-  const commentBox = { x, y, w, h: 108 * s };
+  const commentBox = { x, y, w, h: 80 * s };
   push();
   stroke(INK);
   strokeWeight(2);
   fill(PAPER);
-  rect(x, y, w, 108 * s, 22 * s);
+  rect(x, y, w, 80 * s, 22 * s);
   pop();
-  y += 128 * s;
-  label('장르를 선택하세요 (최대 5개)', y);
-  y += 38 * s;
-  push();
-  textFont(TITLE_FONT);
-  textSize(19 * s);
-  let gx = x;
-  for (const g of music.genres.slice(0, 5)) {
-    const gw = textWidth(g) + 44 * s, on = chosenGenres.includes(g);
-    if (gx + gw > x + w) { gx = x; y += 56 * s; }
-    const b = since(toggledAt[g] || -9999, 300);
-    addButton(g, gx, y, gw, 46 * s, () => toggleGenre(g), {
-      color: on ? GENRE_COLORS[g] || TINT.pink : TINT.cream, size: 19 * s, scale: 1 + 0.18 * sin(PI * b) * (1 - b),
-    });
-    gx += gw + 10 * s;
+  y += 96 * s;
+  // the genre: asked only for a song the machine does not know yet
+  const typed = form ? form.title.value() + '|' + form.artist.value() : '';
+  if (!knownTyped || knownTyped.key !== typed) knownTyped = { key: typed, song: form && form.title.value().trim() ? music.findSong(form.title.value(), form.artist.value()) : null };
+  const known = form && ((form.chosen && form.chosen.song) || knownTyped.song);
+  if (!known) {
+    label('장르를 골라 주세요', y);
+    y += 38 * s;
+    push();
+    textFont(TITLE_FONT);
+    textSize(19 * s);
+    let gx = x;
+    for (const g of music.genres.slice(0, 5)) {
+      const gw = textWidth(g) + 44 * s, on = chosenGenres.includes(g);
+      if (gx + gw > x + w) { gx = x; y += 56 * s; }
+      const b = since(toggledAt[g] || -9999, 300);
+      addButton(g, gx, y, gw, 46 * s, () => toggleGenre(g), {
+        color: on ? GENRE_COLORS[g] || TINT.pink : TINT.cream, size: 19 * s, scale: 1 + 0.18 * sin(PI * b) * (1 - b),
+      });
+      gx += gw + 10 * s;
+    }
+    pop();
   }
-  pop();
   const ready = form && form.title.value().trim() && !submitting;
-  addButton(submitting ? '넣는 중…' : '투입하기 ▶', x, p.y + p.h - pad - 66 * s, w, 66 * s, submitSong,
+  addButton(submitting ? '만드는 중…' : '카드 만들기 ▶', x, p.y + p.h - pad - 66 * s, w, 66 * s, submitSong,
     { color: TINT.green, size: 26 * s, disabled: !ready });
-  placeForm({ titleBox, artistBox, commentBox, s });
+  placeForm({ nameBox, titleBox, artistBox, commentBox, s });
+}
+
+// 문장으로 넣기: one sentence is the coin. The machine finds the songs whose words mean the same.
+function drawSentenceInput(p, x, y, w, s, pad, label, nameBox) {
+  label('듣고 싶은 노래를 문장으로 설명해 주세요', y);
+  y += 36 * s;
+  const commentBox = { x, y, w, h: 150 * s };
+  push();
+  stroke(INK);
+  strokeWeight(2);
+  fill(PAPER);
+  rect(x, y, w, 150 * s, 22 * s);
+  pop();
+  y += 168 * s;
+  const examples = ['비 오는 날 창밖을 보며 듣는 노래', '운동할 때 심장이 뛰는 노래', '새벽에 혼자 걷고 싶은 노래'];
+  label('예시', y);
+  y += 36 * s;
+  for (const ex of examples) {
+    push();
+    textFont(BODY_FONT);
+    textSize(17 * s);
+    const ew = min(w, textWidth(ex) + 36 * s);
+    pop();
+    addButton(ex, x, y, ew, 42 * s, () => { form.comment.value(ex); inputError = ''; }, { color: '#fff', size: 17 * s });
+    y += 52 * s;
+  }
+  const note = inputError || (!music.ready ? '언어 모델을 불러오는 중이에요… ' + music.status : '');
+  if (note) say(note, x + w / 2, p.y + p.h - pad - 96 * s, { size: 15 * s, align: CENTER, color: inputError ? '#c0407a' : '#6b6378', max: w });
+  const ready = form && form.comment.value().trim() && !submitting && music.ready;
+  addButton(submitting ? '읽는 중…' : '노래 찾기 ▶', x, p.y + p.h - pad - 66 * s, w, 66 * s, submitSong,
+    { color: TINT.green, size: 26 * s, disabled: !ready });
+  placeForm({ nameBox, commentBox, s });
 }
 
 function toggleGenre(g) {
@@ -362,6 +470,7 @@ function toggleGenre(g) {
 
 function makeForm() {
   form = {
+    name: createInput('').attribute('placeholder', '다른 방문자에게 보일 이름 (예: 노래요정)').class('field'),
     title: createInput('').attribute('placeholder', '노래 제목').class('field'),
     artist: createInput('').attribute('placeholder', '가수').class('field'),
     comment: createElement('textarea').attribute('placeholder', '예) 비 오는 날 혼자 걷고 싶어지는 잔잔한 노래').class('field area'),
@@ -376,14 +485,15 @@ function makeForm() {
 function showInputForm(show) {
   if (show && !form) makeForm();
   if (!form) return;
-  for (const el of [form.title, form.artist, form.comment, form.list]) show ? el.show() : el.hide();
+  form.comment.attribute('placeholder', inputMode === 'sentence' ? '예) 비 오는 날 혼자 걷고 싶어지는 노래' : '예) 비 오는 날 혼자 걷고 싶어지는 잔잔한 노래');
+  for (const el of [form.name, form.title, form.artist, form.comment, form.list]) show ? el.show() : el.hide();
   if (show) placeForm(null);
 }
 
 // Puts the text boxes over the boxes drawn on the canvas (null: hide them while the panel animates).
 function placeForm(boxes) {
   if (!form) return;
-  const els = [[form.title, boxes && boxes.titleBox], [form.artist, boxes && boxes.artistBox], [form.comment, boxes && boxes.commentBox]];
+  const els = [[form.name, boxes && boxes.nameBox], [form.title, boxes && boxes.titleBox], [form.artist, boxes && boxes.artistBox], [form.comment, boxes && boxes.commentBox]];
   for (const [el, b] of els) {
     if (!b) { el.style('visibility', 'hidden'); continue; }
     const area = el === form.comment, inset = (area ? 14 : 26) * boxes.s;
@@ -392,11 +502,12 @@ function placeForm(boxes) {
     el.size(b.w - 2 * inset, b.h - (area ? 20 * boxes.s : 0));
     el.style('font-size', `${max(16, round((area ? 16 : 19) * boxes.s))}px`);   // under 16px, iPhones zoom in
   }
-  if (boxes) {
+  form.comment.attribute('placeholder', inputMode === 'sentence' ? '예) 비 오는 날 혼자 걷고 싶어지는 노래' : '예) 비 오는 날 혼자 걷고 싶어지는 잔잔한 노래');
+  if (boxes && boxes.titleBox) {
     form.list.position(boxes.titleBox.x + 10 * boxes.s, boxes.titleBox.y + boxes.titleBox.h + 4);
     form.list.style('width', `${boxes.titleBox.w - 20 * boxes.s}px`);
   }
-  form.list.style('visibility', boxes && form.list.elt.children.length ? 'visible' : 'hidden');
+  form.list.style('visibility', boxes && boxes.titleBox && form.list.elt.children.length ? 'visible' : 'hidden');
 }
 
 // The list under the title box: songs in the machine first, then songs found online.
@@ -422,7 +533,10 @@ function chooseSuggestion(item) {
 }
 
 function submitSong() {
-  if (!form.title.value().trim() || submitting) return;
+  if (submitting) return;
+  if (inputMode === 'sentence') return submitSentence();
+  if (!form.title.value().trim()) return;
+  visitorName = form.name.value().trim();
   submitting = true;
   music.addSong({
     ...(form.chosen || {}),   // cover, preview and iTunes id when they picked a suggestion
@@ -430,13 +544,25 @@ function submitSong() {
     artist: form.artist.value(),
     comment: form.comment.value(),
     genre: chosenGenres,
+    by: visitorName,
   }, song => {
-    mySong = song;
     submitting = false;
     form.chosen = null;
     form.list.html('');
     for (const field of [form.title, form.artist, form.comment]) field.value('');
-    startFlying();
-    goTo(2);
+    insertCoin(song);
+  });
+}
+
+function submitSentence() {
+  const sentence = form.comment.value().trim();
+  if (!sentence) return;
+  visitorName = form.name.value().trim();
+  submitting = true;
+  music.describe(sentence).then(c => {
+    submitting = false;
+    if (!c) { inputError = '언어 모델이 없어서 문장을 읽을 수 없어요'; return; }
+    form.comment.value('');
+    insertCoin(c);
   });
 }

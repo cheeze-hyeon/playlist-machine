@@ -26,6 +26,13 @@
     model: 'Xenova/multilingual-e5-small',   // false: never download, use the word matcher
     stats: ['energy', 'valence', 'acoustic', 'tempo'],      // number columns used when present
     statsWeight: 0.35,     // how much those numbers count next to the words
+    listening: null,       // data/listening.json: what people play together (Spotify's Million Playlist Dataset,
+                           // word2vec over playlists), one vector per song, and a bridge from words to it
+    listeningShare: null,  // how much it counts in a song's similarity (0 to 1; default: the file's own share)
+    popularity: 0.8,       // how much a song's popularity (songs.csv 'popularity', 0-100) helps it among close
+                           // songs: a tie-breaker, so a well-known song wins over an obscure one as near
+    sentenceShare: 0,      // the same for sentences: they are matched by meaning (a guessed listening vector for
+                           // a sentence pulled Korean sentences toward unrelated Western songs)
     genres: ['댄스/POP', '발라드', '힙합/R&B', '밴드/록', '인디/포크'],   // order around the map and of colors;
                            // other genres in the data follow
     colors: ['#9b8cf2', '#5fbf8f', '#f28fb3', '#f2b84b', '#6fb2f2', '#c08cf2', '#f29a6f'],
@@ -35,6 +42,8 @@
     float: true,           // songs drift gently on the map
     visitors: null,        // earlier visitors to show, as saved by download() (data/visitors.json)
     online: true,          // suggest() also searches iTunes
+    search: 'deezer',      // where suggest() and details() look songs up: 'deezer' (free, no key, about 10 searches
+                           // a second) with iTunes as the fallback, or 'itunes' (about 20 a minute)
     country: 'US',         // iTunes store to search; the US store has most Korean songs
     genreMap: {            // iTunes genre -> our genre, for suggestions; K-Pop is left to the visitor
       'Pop': '댄스/POP', 'Dance': '댄스/POP', 'Electronic': '댄스/POP',
@@ -47,6 +56,7 @@
   };
   const SPRINGS = 6;       // on the map, each song is pulled toward this many similar songs
   const REACH = 150;       // songs further apart than this do not push each other
+  const STEP = 0.6;        // how far the 더 신나게 / 더 잔잔하게 / 기분 반전 buttons step (a unit vector plus STEP x the direction)
   const WORD_DIM = 512;
 
   class MusicEngine {
@@ -57,6 +67,7 @@
       this.view = { x: 0, y: 0, z: 0, zoom: 1, yaw: -0.55, pitch: 0.3 };
       this._rows = rowsOf(data);
       this._model = null;
+      this._listen = readListening(this.options.listening);
       this._goal = null;
       this._area = null;
       this._fitted = false;
@@ -86,6 +97,9 @@
       for (const entry of this._entries) this._merge(entry, true);
       this.links = dedupe([...(archive.links || []), ...this._local.links], l => l.time + '|' + l.from)
         .filter(l => this._byId.has(l.from) && this._byId.has(l.to));
+      this.playlists = dedupe([...(archive.playlists || []), ...this._local.playlists], p => p.time + '|' + p.songs.length)
+        .sort((a, b) => a.time - b.time);
+      this.sentences = dedupe([...(archive.sentences || []), ...this._local.sentences], e => e.time + '|' + e.text);
       this._findGenres();
     }
 
@@ -184,7 +198,42 @@
     }
 
     // song.vec = song.tvec with the number columns added on, length 1
+    // With listening vectors, song.vec = (the above, scaled) followed by (the song's listening vector, scaled):
+    // similarity is then (1 - share) x the words' similarity + share x the listening similarity.
     _finish(song) {
+      this._finishWords(song);
+      const L = this._listen;
+      if (!L) return;
+      const known = !song.sentence && L.byId.get(song.id);
+      // how much the listening part counts: by how much is known (song in the playlists 't', artist only 'a',
+      // guessed 'n'), and less for Korean songs ('k…': in American playlists they mostly sit together whatever they
+      // sound like), unless listeningShare says one share for all
+      const lv = (langOf(song) === 'ko' ? 'k' : '') + (known ? L.level.get(song.id) : 'n');
+      const share = song.sentence ? this.options.sentenceShare
+        : this.options.listeningShare ?? (L.shares ? L.shares[lv] ?? L.shares[lv.slice(-1)] ?? L.share : L.share);
+      const m = known || (share ? this._guessListening(song) : new Float32Array(L.dim));
+      const a = Math.sqrt(1 - share), b = Math.sqrt(share), words = song.vec, out = new Float32Array(words.length + m.length);
+      for (let j = 0; j < words.length; j++) out[j] = a * words[j];
+      for (let j = 0; j < m.length; j++) out[words.length + j] = b * m[j];
+      song.vec = out;
+      song.lvec = m;
+      song.listening = known ? 'known' : 'guessed';
+    }
+
+    // A listening vector for a song that has none (a visitor's new song): the average of its closest songs by
+    // words, among songs in the same language (Korean or not), so a Korean song is not pulled toward Western
+    // songs that merely share its theme. The bridge stands in while too few songs are ready.
+    _guessListening(song) {
+      const L = this._listen, lang = langOf(song);
+      const pool = this.songs.filter(o => o !== song && o.lvec && o.tvec && langOf(o) === lang);
+      if (pool.length < 50) return unit(bridge(L, song.tvec));
+      const scored = pool.map(o => ({ o, d: dot(song.tvec, o.tvec) })).sort((x, y) => y.d - x.d).slice(0, 15);
+      const out = new Float32Array(L.dim);
+      for (const { o, d } of scored) { const w = Math.max(d, 0) + 1e-6; for (let j = 0; j < L.dim; j++) out[j] += w * o.lvec[j]; }
+      return unit(out);
+    }
+
+    _finishWords(song) {
       const v = song.tvec, names = this.options.stats, w = this.options.statsWeight / Math.sqrt(names.length || 1);
       const out = new Float32Array(v.length + names.length);
       out.set(v);
@@ -257,7 +306,7 @@
           genre: listOf(entry.genre ?? entry.genres), tags: listOf(entry.tags),
           comment: clean(entry.comment ?? entry.description), by: clean(entry.by), time: Date.now(),
         };
-        for (const k of ['cover', 'preview', 'itunes', 'youtube']) if (clean(entry[k])) e[k] = clean(entry[k]);
+        for (const k of ['cover', 'preview', 'itunes', 'deezer', 'youtube']) if (clean(entry[k])) e[k] = clean(entry[k]);
         if (!e.title) throw new Error('addSong needs a title');
         const known = (entry.song && this._song(entry.song)) || this._byItunes(e.itunes, `${e.title} · ${e.artist}`)
           || this.findSong(e.title, e.artist);
@@ -287,6 +336,8 @@
           id: squash(title) + '|' + squash(artist), title, artist, genre: '', genres: [], tags: [],
           description: '', comments: [], stats: readStats(row, this.options.stats),
           youtube: '', cover: '', preview: '', itunes: '', itunes_name: '', alt_name: '', year: '', by: clean(row.by), visitor,
+          popularity: Number.isFinite(parseFloat(row.popularity)) ? clamp(parseFloat(row.popularity) / 100, 0, 1) : null,
+          language: clean(row.language),
           x: 0, y: 0, vec: null, near: [],
         };
         const r = rand(song.id);
@@ -358,20 +409,15 @@
       if (!this.options.online) return;
       this._suggestTimer = setTimeout(async () => {
         try {
-          const data = await (await fetch(itunesUrl(text, this.options.country, 15))).json();
+          const results = await this._lookup(text, 15);
           if (ticket !== this._suggestTicket) return;   // they kept typing
           const list = [...local], seen = new Set(local.map(x => x.song.id));
-          const results = (data.results || []).filter(r => !/karaoke|instrumental/i.test(r.primaryGenreName));
           for (const r of results) {
-            const known = this._byItunes(r.trackId, `${r.trackName} · ${r.artistName}`) || this.findSong(r.trackName, r.artistName);
-            const key = known ? known.id : squash(r.trackName) + '|' + squash(r.artistName);
+            const known = this._byItunes(r.itunes, `${r.title} · ${r.artist}`) || this.findSong(r.title, r.artist);
+            const key = known ? known.id : squash(r.title) + '|' + squash(r.artist);
             if (seen.has(key)) continue;
             seen.add(key);
-            list.push(known ? fromSong(known) : {
-              title: r.trackName, artist: r.artistName, genre: this._mapGenre(r.primaryGenreName),
-              cover: art(r.artworkUrl100), preview: r.previewUrl || '',
-              itunes: String(r.trackId), itunesGenre: r.primaryGenreName || '', song: null,
-            });
+            list.push(known ? fromSong(known) : { ...r, song: null });
           }
           callback(list.slice(0, count));
         } catch (err) { /* offline: the machine's own songs are all we have */ }
@@ -391,32 +437,85 @@
     }
 
     // A cover and 30-second preview for a song that has none yet (most of songs.csv): looked up
-    // on iTunes when the song is shown, and remembered in this browser. Resolves to the song.
-    details(song, callback) {
+    // (Deezer, else iTunes) when the song is shown, and remembered in this browser. Resolves to the song.
+    // Deezer's preview links expire after a while; they are looked up again then, or with { fresh: true }
+    // (e.g. when a preview fails to play).
+    details(song, callback, options = {}) {
       const s = this._song(song);
       const job = (async () => {
-        if (!s || (s.cover && s.preview)) return s;
+        if (!s) return s;
         const store = this.options.storageKey + ':details';
         let cache = {};
         try { cache = JSON.parse(localStorage.getItem(store)) || {}; } catch (e) { /* none yet */ }
-        if (!cache[s.id] && this.options.online) {
-          const [altTitle, altArtist] = (s.alt_name || '').split(' · ');
-          const term = altTitle ? `${altTitle} ${altArtist || ''}` : `${s.title} ${s.artist}`;
-          const data = await (await fetch(itunesUrl(term, this.options.country, 10))).json();
-          const names = [s.artist, altArtist].filter(Boolean).map(squash);
-          const found = (data.results || []).filter(r => !/karaoke|instrumental/i.test(r.primaryGenreName));
-          const r = found.find(x => names.includes(squash(x.artistName))) || found[0];
-          cache[s.id] = r ? {
-            cover: art(r.artworkUrl100), preview: r.previewUrl || '', itunes: String(r.trackId),
-            itunes_name: `${r.trackName} · ${r.artistName}`,
-          } : {};
+        const old = cache[s.id];
+        // looked up again: when asked, when the link has run out, and (every few hours) when none was found
+        const stale = old && (options.fresh || expired(old.preview) || (!old.preview && Date.now() - (old.at || 0) > 3 * 3600e3));
+        if (s.cover && s.preview && !stale && !expired(s.preview)) return s;
+        if ((!old || stale) && this.options.online) {
+          const r = await this._findPreview(s);
+          cache[s.id] = r ? { cover: r.cover, preview: r.preview, itunes: r.itunes, deezer: r.deezer, itunes_name: `${r.title} · ${r.artist}`, at: Date.now() } : { at: Date.now() };
           try { localStorage.setItem(store, JSON.stringify(cache)); } catch (e) { /* storage full: fine */ }
         }
-        for (const [k, v] of Object.entries(cache[s.id] || {})) if (!s[k]) s[k] = v;
+        const fresh = !old || stale;
+        for (const [k, v] of Object.entries(cache[s.id] || {})) if (v && (!s[k] || (fresh && k === 'preview'))) s[k] = v;
         return s;
       })().catch(() => s);
       if (callback) job.then(callback);
       return job;
+    }
+
+    // The song online, with a preview if any store has one: Deezer with the names we have; else iTunes, which
+    // knows Korean artists by their Korean names; else Deezer again with the names iTunes uses (ZICO, not 지코).
+    async _findPreview(s) {
+      const [altTitle, altArtist] = (s.alt_name || s.itunes_name || '').split(' · ');
+      const names = [s.artist, altArtist].filter(Boolean).map(squash);
+      const sameArtist = x => names.some(n => n && (squash(x.artist) === n || squash(x.artist).includes(n) || n.includes(squash(x.artist))));
+      const titles = [s.title, altTitle].filter(Boolean).map(squash);
+      const choose = list => list.find(x => x.preview && sameArtist(x)) || list.find(x => x.preview) || list[0] || null;
+      // Deezer is trusted only for the same artist, or the same title in Korean (unique enough); else iTunes decides
+      const trusted = list => list.find(x => x.preview && sameArtist(x))
+        || list.find(x => x.preview && titles.includes(squash(x.title)) && /[가-힣]/.test(x.title)) || null;
+      const safe = p => p.catch(() => []);
+      let best = null;
+      if (this.options.search === 'deezer') {
+        const first = await safe(this._lookup(`${s.title} ${s.artist}`, 10, 'deezer'));
+        best = trusted(first);
+        if (best) return best;
+        if (altTitle) {
+          const r = trusted(await safe(this._lookup(`${altTitle} ${altArtist || ''}`, 10, 'deezer')));
+          if (r) return r;
+        }
+      }
+      const it = choose(await safe(this._lookup(`${s.title} ${s.artist}`, 10, 'itunes')));
+      if (it && it.preview) return it;
+      if (it && this.options.search === 'deezer') {
+        const list = await safe(this._lookup(`${it.title} ${it.artist}`, 10, 'deezer'));
+        const r = list.find(x => x.preview && squash(x.artist) === squash(it.artist)) || null;
+        if (r) return { ...r, itunes: it.itunes };
+      }
+      return best || it;
+    }
+
+    // Songs found online for a search: [{ title, artist, genre, cover, preview, itunes, deezer, itunesGenre }].
+    // source: 'deezer' or 'itunes'; by default the search option, with iTunes when Deezer cannot be reached.
+    async _lookup(term, limit, source = null) {
+      if (source === 'deezer' || (!source && this.options.search === 'deezer')) {
+        try {
+          const data = await jsonp(`https://api.deezer.com/search?q=${encodeURIComponent(term)}&limit=${limit}`);
+          if (data && Array.isArray(data.data)) {
+            return data.data.filter(r => r.preview && !/karaoke|instrumental|inst\.|\bmr\b|piano ver|커버|cover\)/i.test(r.title)).map(r => ({
+              title: r.title, artist: r.artist.name, genre: '', cover: r.album.cover_big || r.album.cover_medium || '',
+              preview: r.preview, itunes: '', deezer: String(r.id), itunesGenre: '',
+            }));
+          }
+        } catch (err) { /* Deezer unreachable: try iTunes */ }
+        if (source === 'deezer') return [];
+      }
+      const data = await (await fetch(itunesUrl(term, this.options.country, limit))).json();
+      return (data.results || []).filter(r => !/karaoke|instrumental/i.test(r.primaryGenreName)).map(r => ({
+        title: r.trackName, artist: r.artistName, genre: this._mapGenre(r.primaryGenreName), cover: art(r.artworkUrl100),
+        preview: r.previewUrl || '', itunes: String(r.trackId), deezer: '', itunesGenre: r.primaryGenreName || '',
+      }));
     }
 
     randomSongs(count, filter = {}) {
@@ -459,6 +558,11 @@
         energy: [this._stat(s, 'energy'), this._stat(o, 'energy')],
         valence: [this._stat(s, 'valence'), this._stat(o, 'valence')],
       };
+    }
+
+    // A song's popularity from 0 to 1 (0.5 when not known).
+    _pop(s) {
+      return s.popularity ?? 0.5;
     }
 
     _stat(s, name) {
@@ -513,6 +617,7 @@
         c.score = Math.exp((c.similarity - best) / spread);
         if (src.genres.length && !c.song.genres.some(g => src.genres.includes(g))) c.score *= 1 + 2 * serendipity;
         if (src.artist && squash(c.song.artist) === squash(src.artist)) c.score *= 0.4;
+        c.score *= Math.exp(this.options.popularity * (this._pop(c.song) - 0.5));
         Object.assign(c, explain(src, c.song, c.similarity, best));
       }
       return list.sort((a, b) => b.score - a.score).slice(0, count);
@@ -532,8 +637,392 @@
 
     _song(x) {
       if (!x) return null;
+      if (x.sentence && x.vec) return x;   // a sentence coin from describe()
       if (typeof x === 'string') return this.getSong(x) || this.findSong(x);
       return this._byId.get(x.id) === x ? x : null;
+    }
+
+    // ---------- the vending machine ----------
+
+    // A sentence as a coin, e.g. '비 오는 날 혼자 걷고 싶은 노래': an object like a song (title = the sentence,
+    // genre = the commonest among its closest songs) that vend(), compare(), recommend() and the views take.
+    // Needs the language model: resolves to null without it.
+    async describe(text) {
+      await this._whenReady;
+      const t = clean(text);
+      if (!this._model || !t) return null;
+      const coin = {
+        id: 'sentence:' + t, title: t, artist: '', genre: '', genres: [], tags: [], stats: {}, comments: [],
+        description: t, sentence: true, madeAt: Date.now(),
+      };
+      [coin.tvec] = (await this._embed([t])).map(v => this._centered(v));
+      this._finish(coin);
+      const scored = this.songs.filter(s => s.vec).map(s => ({ song: s, similarity: dot(coin.vec, s.vec) }));
+      scored.sort((a, b) => b.similarity - a.similarity);
+      coin.near = scored.slice(0, SPRINGS);
+      const votes = new Map();
+      for (const n of scored.slice(0, 20)) votes.set(n.song.genre, (votes.get(n.song.genre) || 0) + 1);
+      coin.genre = [...votes].sort((a, b) => b[1] - a[1])[0]?.[0] || '';
+      coin.genres = coin.genre ? [coin.genre] : [];
+      return coin;
+    }
+
+    // One song from the vending machine's buttons, relative to the coin (a song or a sentence coin):
+    //   twin    the closest song                       like    a close song, other artists and genres favoured (like pick)
+    //   jump    the closest song of another genre      up/down the closest song to a step toward more / less energy
+    //   flip    a step toward the other brightness     hate    the furthest song of the same genre
+    //   far     the furthest song of all               random  any song (to compare with)
+    // Returns { song, mode, similarity, target, stat, sign, why, sharedTags, sameGenre } or null. target: the point
+    // the up / down / flip buttons aimed at (a vector), stat: 'energy' or 'valence', sign: +1 more, -1 less.
+    // options.exclude: songs not to give again.
+    vend(from, mode, options = {}) {
+      const src = this._song(from);
+      if (!src || !src.vec) return null;
+      const skip = new Set([...(options.exclude || [])].map(x => (typeof x === 'string' ? x : x.id)));
+      const twinOf = s => squash(s.artist) === squash(src.artist) && dot(src.vec, s.vec) > 0.93;   // the same song again
+      const pool = this.songs.filter(s => s.vec && s !== src && s.id !== src.id && !skip.has(s.id) && !twinOf(s));
+      if (!pool.length) return null;
+      const sim = s => dot(src.vec, s.vec);
+      const most = (list, f) => {
+        let best = null, top = -Infinity;
+        for (const s of list) { const v = f(s); if (v > top) { top = v; best = s; } }
+        return best;
+      };
+      const genres = src.genres.length ? src.genres : [this._guessGenre(src)].filter(Boolean);
+      const inGenre = s => s.genres.some(g => genres.includes(g));
+      let song = null, target = null, stat = null, sign = 0;
+      if (mode === 'twin') song = most(pool, s => sim(s) + 0.025 * this.options.popularity * (this._pop(s) - 0.5));
+      else if (mode === 'like') {
+        const list = this._rank(src, { serendipity: 0.35, count: 12, exclude: [...skip] });
+        let r = Math.random() * list.reduce((t, c) => t + c.score, 0);
+        song = (list.find(c => (r -= c.score) <= 0) || list[0] || {}).song || null;
+      } else if (mode === 'jump') song = most(pool.filter(s => s.genres.length && !inGenre(s)), sim);
+      else if (mode === 'hate') song = most(pool.filter(inGenre), s => -sim(s)) || most(pool, s => -sim(s));
+      else if (mode === 'far') song = most(pool, s => -sim(s));
+      else if (mode === 'random') song = pool[Math.floor(Math.random() * pool.length)];
+      else if (mode === 'up' || mode === 'down' || mode === 'flip') {
+        stat = mode === 'flip' ? 'valence' : 'energy';
+        const mine = this._stat(src, stat) ?? 0.5, d = this.direction(stat);
+        sign = mode === 'up' ? 1 : mode === 'down' ? -1 : mine >= 0.5 ? -1 : 1;
+        target = unit(Float32Array.from(src.vec, (x, j) => x + sign * STEP * d[j]));
+        // songs really further that way: 0.15 more (less near the end of the scale), else any bit more
+        const room = sign > 0 ? 1 - mine : mine, gap = Math.min(0.15, Math.max(0.05, room / 2));
+        const by = s => { const v = this._stat(s, stat); return v == null ? -1 : sign * (v - mine); };
+        const moved = pool.filter(s => by(s) >= gap - 1e-9);
+        const some = moved.length ? moved : pool.filter(s => by(s) > 1e-9);
+        song = most(some.length ? some : pool, s => dot(target, s.vec));
+      }
+      if (!song) return null;
+      let best = -Infinity;
+      for (const s of this.songs) if (s !== src && s.vec) best = Math.max(best, sim(s));
+      const similarity = sim(song);
+      return { song, mode, similarity, target, stat, sign, ...explain(src, song, similarity, best) };
+    }
+
+    // A whole playlist for `from` (a song or a sentence coin): songs close to it, no song twice, at most two by
+    // one artist, spread out a little (each pick also pays for how close it is to the songs already picked, so
+    // the list is not ten copies of one corner), then put in playing order: each song leads to the closest of
+    // the rest. Returns _rank()-style items { song, mode: 'list', similarity, why, ... } in that order.
+    // options: count (10), exclude (songs not to give), variety (0 to 1, 0.35), after (a song the order
+    // continues from, e.g. the last song already in the visitor's playlist; default `from`).
+    playlist(from, options = {}) {
+      const src = this._song(from);
+      if (!src || !src.vec) return [];
+      const count = options.count ?? 10, variety = clamp(options.variety ?? 0.35, 0, 1);
+      const skip = new Set([...(options.exclude || [])].map(x => (typeof x === 'string' ? x : x.id)));
+      const pool = this._rank(src, { serendipity: 0.15, count: count * 8, exclude: [...skip] })
+        .filter(c => c.song.vec && c.song.id !== src.id && !(src.artist && squash(c.song.artist) === squash(src.artist) && c.similarity > 0.93));
+      const picked = [], perArtist = new Map(), titles = new Set();
+      while (picked.length < count && pool.length) {
+        let best = -1, top = -Infinity;
+        pool.forEach((c, i) => {
+          if ((perArtist.get(squash(c.song.artist)) || 0) >= 2 || titles.has(squash(c.song.title))) return;
+          const crowd = picked.reduce((m, p) => Math.max(m, dot(p.song.vec, c.song.vec)), 0);
+          const v = c.similarity - variety * crowd + 0.05 * this.options.popularity * (this._pop(c.song) - 0.5);
+          if (v > top) { top = v; best = i; }
+        });
+        if (best < 0) break;
+        const [c] = pool.splice(best, 1);
+        picked.push(c);
+        perArtist.set(squash(c.song.artist), (perArtist.get(squash(c.song.artist)) || 0) + 1);
+        titles.add(squash(c.song.title));
+      }
+      const order = [];
+      let at = ((options.after && this._song(options.after)) || src).vec;
+      while (picked.length) {
+        let i = 0;
+        picked.forEach((c, j) => { if (dot(at, c.song.vec) > dot(at, picked[i].song.vec)) i = j; });
+        const [c] = picked.splice(i, 1);
+        order.push({ ...c, mode: 'list' });
+        at = c.song.vec;
+      }
+      return order;
+    }
+
+    _guessGenre(s) {
+      const votes = new Map();
+      for (const n of (s.near || []).slice(0, 6)) votes.set(n.song.genre, (votes.get(n.song.genre) || 0) + 1);
+      return [...votes].sort((a, b) => b[1] - a[1])[0]?.[0] || '';
+    }
+
+    // How close every song is to `from` (cosine similarity, -1 to 1), in the order of music.songs (NaN: not read yet).
+    similarities(from) {
+      const v = this.vectorOf(from);
+      return Float32Array.from(this.songs, s => (s.vec && v ? dot(v, s.vec) : NaN));
+    }
+
+    // The numbers a song (or a sentence coin) is: 384 from its words, then energy, valence, acoustic, tempo.
+    // A vector (Float32Array) passes through, e.g. vend()'s target.
+    vectorOf(x) {
+      if (x instanceof Float32Array) return x;
+      const s = this._song(x);
+      return s && s.vec ? s.vec : null;
+    }
+
+    // The words a song is read from (description, visitors' sentences, tags); for a sentence coin, the sentence.
+    textOf(x) {
+      const s = this._song(x);
+      return !s ? '' : s.sentence ? s.title : songText(s);
+    }
+
+    // A direction through all the songs, as a unit vector (cached), for the 2D views and the up / down / flip buttons:
+    //   'energy', 'valence'  the average song high in it (0.7 or more) minus the average low one (0.3 or less)
+    //   'tag:여름'            the average song with the tag minus the average song
+    //   'axis:0' to 'axis:2'  the map's three axes (main directions)
+    direction(name) {
+      if (!this._dirs) this._dirs = new Map();
+      if (this._dirs.has(name)) return this._dirs.get(name);
+      const list = this.songs.filter(s => s.vec);
+      let d = null;
+      if (name.startsWith('axis:')) {
+        const w = this._frame && this._frame.w[+name.slice(5)];
+        if (w) d = unit(Float32Array.from(w));
+      } else {
+        const tag = name.startsWith('tag:') ? name.slice(4) : null;
+        const hi = tag ? list.filter(s => s.tags.includes(tag)) : list.filter(s => s.stats[name] >= 0.7);
+        const lo = tag ? list : list.filter(s => s.stats[name] <= 0.3);
+        if (hi.length >= 3 && lo.length >= 3) {
+          const a = average(hi.map(s => s.vec)), b = average(lo.map(s => s.vec));
+          d = Float32Array.from(a, (x, j) => x - b[j]);
+          // moods and tags move the words only, not the listening part: #이별 songs are mostly Korean, so a
+          // listening part would drag any song toward Korean ballads instead of toward a sadder song like it
+          if (this._listen) d.fill(0, d.length - this._listen.dim);
+          unit(d);
+        }
+      }
+      this._dirs.set(name, d);
+      return d;
+    }
+
+    // What people play along with a song the machine knows little about (a visitor's song that is not in the
+    // playlists data, e.g. an anime song): the songs on its artist's Deezer radio, which is Deezer's own
+    // recommender. They join the machine for this visit only (not saved), with the song's listening vector,
+    // since people do listen to them together. Resolves to [songs], best first ([] offline or not found).
+    async listenAlike(from, count = 25) {
+      const s = this._song(from);
+      if (!s || s.sentence || !this.options.online) return [];
+      if (s._alike) return s._alike;
+      try {
+        const hits = (await jsonp(`https://api.deezer.com/search?q=${encodeURIComponent(s.title + ' ' + s.artist)}&limit=5`)).data || [];
+        const t = hits.find(x => squash(x.artist.name) === squash(s.artist)) || hits[0];
+        if (!t) return (s._alike = []);
+        const radio = (await jsonp(`https://api.deezer.com/artist/${t.artist.id}/radio?limit=${count}`)).data || [];
+        const list = [];
+        for (const r of radio) {
+          if (!r.preview || squash(r.title) === squash(s.title)) continue;
+          let song = this.findSong(r.title, r.artist.name);
+          if (!song) {
+            song = this._merge({
+              title: r.title, artist: r.artist.name, cover: r.album && r.album.cover_big, preview: r.preview,
+              genre: s.genres, description: [r.title, r.artist.name, r.album && r.album.title].filter(Boolean).join(' · '),
+            }, false);
+            song.online = true;
+            this._setVectors([song], await this._textVectors([songText(song)]));
+            if (s.lvec && song.listening !== 'known') this._listenLike(song, s.lvec);
+            this._meet(song, true);
+          }
+          list.push(song);
+        }
+        s._alike = list;
+        return list;
+      } catch (err) {
+        return [];
+      }
+    }
+
+    // Gives a song a listening vector (and rebuilds its vector with it).
+    _listenLike(song, m) {
+      const L = this._listen;
+      if (!L || !song.vec) return;
+      const share = this.options.listeningShare ?? (L.shares ? L.shares.a : L.share), words = song.vec.length - L.dim;
+      const old = song.vec.slice(0, words), n = Math.sqrt(dot(old, old)) || 1, w = Math.sqrt(1 - share) / n, a = Math.sqrt(share);
+      for (let j = 0; j < words; j++) song.vec[j] = old[j] * w;   // the word part rescaled for the new share
+      for (let j = 0; j < L.dim; j++) song.vec[words + j] = a * m[j];
+      song.lvec = m;
+      song.listening = 'alike';
+    }
+
+    // A direction from any words, e.g. 'anime' or '비 오는 날': what the language model makes of them, against
+    // the average song (word part only). Resolves to its name for direction(), along() and the mixer, or null
+    // without the language model.
+    async wordDirection(text) {
+      const t = clean(text);
+      if (!t) return null;
+      const name = 'word:' + t;
+      if (this._dirs && this._dirs.get(name)) return name;
+      const c = await this.describe(t);
+      if (!c) return null;
+      const d = Float32Array.from(c.vec);
+      if (this._listen) d.fill(0, d.length - this._listen.dim);
+      if (!this._dirs) this._dirs = new Map();
+      this._dirs.set(name, unit(d));
+      return name;
+    }
+
+    // Where x (a song, a sentence coin or a vector) sits along a direction (see direction()).
+    along(x, name) {
+      return dot(this.vectorOf(x), this.direction(name));
+    }
+
+    // Where every song sits along a direction, in the order of music.songs (cached).
+    alongAll(name) {
+      if (!this._alongs || this._alongs.n !== this.songs.length) this._alongs = { n: this.songs.length, map: new Map() };
+      if (!this._alongs.map.has(name)) {
+        const d = this.direction(name);
+        this._alongs.map.set(name, Float32Array.from(this.songs, s => (s.vec && d ? dot(s.vec, d) : NaN)));
+      }
+      return this._alongs.map.get(name);
+    }
+
+    // The flat slice through the middle of the space that holds both a and b (songs, coins or vectors). In it
+    // the angle between a and b is their real angle; every other song is its shadow on the slice.
+    // { at(x) -> [x, y] (a at [1, 0], b above the x axis), all: [x0, y0, x1, y1, ...] in the order of music.songs }
+    plane(a, b) {
+      const va = this.vectorOf(a), vb = this.vectorOf(b);
+      const e1 = unit(Float32Array.from(va)), c = dot(e1, vb);
+      const e2 = unit(Float32Array.from(vb, (x, j) => x - c * e1[j]));
+      const at = x => { const v = this.vectorOf(x); return v ? [dot(v, e1), dot(v, e2)] : [NaN, NaN]; };
+      const all = new Float32Array(2 * this.songs.length);
+      this.songs.forEach((s, i) => { [all[2 * i], all[2 * i + 1]] = s.vec ? [dot(s.vec, e1), dot(s.vec, e2)] : [NaN, NaN]; });
+      return { at, all };
+    }
+
+    // How much of the real distance between a and b a 2D view along two directions shows, 0 to 1.
+    shownShare(a, b, nameX, nameY) {
+      const va = this.vectorOf(a), vb = this.vectorOf(b), dx = this.direction(nameX), dy = this.direction(nameY);
+      if (!va || !vb || !dx || !dy) return 0;
+      const diff = Float32Array.from(va, (x, j) => x - vb[j]), n = Math.sqrt(dot(diff, diff)) || 1;
+      const c = dot(dx, dy), ey = unit(Float32Array.from(dy, (x, j) => x - c * dx[j]));   // the view's flat slice
+      return Math.min(1, Math.hypot(dot(diff, dx), dot(diff, ey)) / n);
+    }
+
+    // Where x sits along a direction among all songs, 0 (lowest) to 1 (highest), e.g. for a hexagon chart.
+    rankAlong(x, name) {
+      if (!this._sorted || this._sorted.n !== this.songs.length) this._sorted = { n: this.songs.length, map: new Map() };
+      if (!this._sorted.map.has(name)) this._sorted.map.set(name, Float32Array.from(this.alongAll(name).filter(Number.isFinite)).sort());
+      const list = this._sorted.map.get(name), v = this.along(x, name);
+      let lo = 0, hi = list.length;
+      while (lo < hi) { const mid = (lo + hi) >> 1; if (list[mid] < v) lo = mid + 1; else hi = mid; }
+      return list.length ? lo / list.length : 0.5;
+    }
+
+    // The value along a direction that a share q (0 to 1) of all songs are below: the inverse of rankAlong.
+    alongAt(name, q) {
+      this.rankAlong(this.songs.find(s => s.vec), name);   // makes sure the sorted values are there
+      const list = this._sorted.map.get(name);
+      return list.length ? list[Math.round(clamp(q, 0, 1) * (list.length - 1))] : 0;
+    }
+
+    // Song arithmetic, like word vectors: terms [{ x, sign }] (songs, coins or vectors; sign +1 or -1), e.g.
+    // A - B + C. Returns the sum made length 1 and the songs closest to it, leaving out the terms:
+    // { target, results: [{ song, similarity }] }
+    combine(terms, count = 5) {
+      const parts = terms.map(t => ({ v: this.vectorOf(t.x), sign: t.sign || 1 })).filter(t => t.v);
+      if (!parts.length) return null;
+      const target = new Float32Array(parts[0].v.length);
+      for (const p of parts) for (let j = 0; j < target.length; j++) target[j] += p.sign * p.v[j];
+      unit(target);
+      const skip = new Set(terms.map(t => t.x && t.x.id).filter(Boolean));
+      const results = this.songs.filter(o => o.vec && !skip.has(o.id)).map(o => ({ song: o, similarity: dot(target, o.vec) }))
+        .sort((a, b) => b.similarity - a.similarity).slice(0, count);
+      return { target, results };
+    }
+
+    // How the language model reads x (a song or a sentence coin), step by step, for showing it:
+    // { text, tokens: ['<s>', '▁query', ':', ...], tokenVectors: [384 numbers per token], pooled (their average,
+    //   length 1), centred (minus the average song, length 1: the song's 384), vector (vectorOf(x), 388) }.
+    // Needs the language model: resolves to null without it.
+    async reading(x) {
+      await this._whenReady;
+      const s = this._song(x);
+      if (!s || !this._model) return null;
+      const text = (/e5/i.test(this.options.model) ? 'query: ' : '') + (s.sentence ? s.title : songText(s));
+      const tok = this._model.tokenizer, enc = tok(text);
+      const ids = Array.from(enc.input_ids.data, Number);
+      let tokens = tok.tokenize ? [tok.bos_token || '<s>', ...tok.tokenize(text), tok.eos_token || '</s>'] : [];
+      if (tokens.length !== ids.length) tokens = ids.map(id => tok.decode([id]));   // pieces with their word marks (▁)
+      const out = await this._model(text, { pooling: 'none', normalize: false });
+      const [, n, d] = out.dims, data = out.data;
+      const tokenVectors = [];
+      for (let i = 0; i < n; i++) tokenVectors.push(Float32Array.from(data.subarray(i * d, (i + 1) * d)));
+      const pooled = unit(average(tokenVectors));
+      return { text, tokens: tokens.slice(0, n), ids: ids.slice(0, n), tokenVectors, pooled, centred: this._centered(pooled), vector: this.vectorOf(s) };
+    }
+
+    // A sentence a visitor put in as a coin, kept with their name for later visitors (and in visitors.json).
+    noteSentence(coin, by) {
+      const c = this._song(coin);
+      if (!c || !c.sentence) return;
+      const e = { text: c.title, by: clean(by), time: c.madeAt || Date.now() };
+      this._local.sentences.push(e);
+      this.sentences.push(e);
+      this._save();
+    }
+
+    // What earlier visitors said that means much the same as x (a song or a sentence coin): their sentences,
+    // and their sentences about songs they put in. Closest first:
+    // [{ text, by, time, similarity, song (the song it was about, or null), kept (songs they kept from that coin) }]
+    async echoes(x, count = 3) {
+      await this._whenReady;
+      const c = this._song(x);
+      if (!c || !c.tvec || !this._model) return [];
+      const before = (c.madeAt || Date.now()) - 5000;
+      const said = [
+        ...this.sentences.map(e => ({ text: e.text, by: e.by, time: e.time, song: null })),
+        ...this.songs.flatMap(s => s.comments.map(m => ({ text: m.text, by: m.by, time: m.time, song: s }))),
+      ].filter(e => e.text && e.time < before && !(e.song && e.song === c && c.comments.some(m => m.time >= before)));
+      if (!said.length) return [];
+      const vectors = (await this._embed(said.map(e => e.text))).map(v => this._centered(v));
+      said.forEach((e, i) => {
+        e.similarity = dot(c.tvec, vectors[i]);
+        const p = this.playlists.filter(q => (e.song ? q.coin.id === e.song.id : q.coin.text === e.text));
+        e.kept = dedupe(p.flatMap(q => q.songs.map(t => this.getSong(t.id))).filter(Boolean), o => o.id);
+      });
+      return said.sort((a, b) => b.similarity - a.similarity).slice(0, count);
+    }
+
+    // The average song's 384 numbers from words (subtracted from every song so that songs differ more clearly).
+    averageSong() {
+      return this._mean ? Float32Array.from(this._mean) : null;
+    }
+
+    // The commonest tags: [[tag, count], ...]
+    topTags(count = 30) {
+      return [...countTags(this.songs)].sort((a, b) => b[1] - a[1]).slice(0, count);
+    }
+
+    // A visitor's finished playlist, kept for the day's record (and in visitors.json by download()):
+    // coin (a song or a sentence coin), songs: [{ song, mode }], by (a name, optional).
+    savePlaylist({ coin, songs, by }) {
+      const c = this._song(coin);
+      const p = {
+        time: Date.now(), by: clean(by), coin: c && c.sentence ? { text: c.title } : { id: c ? c.id : '' },
+        songs: songs.map(x => ({ id: (x.song || x).id, mode: x.mode || '' })),
+      };
+      this._local.playlists.push(p);
+      this.playlists.push(p);
+      this._save();
+      return p;
     }
 
     // ---------- the map ----------
@@ -940,9 +1429,11 @@
     _load() {
       try {
         const d = JSON.parse(localStorage.getItem(this.options.storageKey + ':visitors'));
-        if (d && d.version === 1) return { entries: d.entries || [], links: d.links || [] };
+        if (d && d.version === 1) {
+          return { entries: d.entries || [], links: d.links || [], playlists: d.playlists || [], sentences: d.sentences || [] };
+        }
       } catch (e) { /* nothing saved */ }
-      return { entries: [], links: [] };
+      return { entries: [], links: [], playlists: [], sentences: [] };
     }
 
     // Only this browser's new visitors are kept here; earlier ones come from data/visitors.json.
@@ -957,7 +1448,10 @@
     // Saves all visitors (earlier ones and this browser's) as visitors.json. Commit it to
     // data/visitors.json and every copy of the machine shows them.
     download(filename = 'visitors.json') {
-      const data = { version: 1, savedAt: new Date().toISOString(), entries: this._entries, links: this.links };
+      const data = {
+        version: 1, savedAt: new Date().toISOString(), entries: this._entries, links: this.links, playlists: this.playlists,
+        sentences: this.sentences,
+      };
       const a = document.createElement('a');
       a.href = URL.createObjectURL(new Blob([JSON.stringify(data, null, 2)], { type: 'application/json' }));
       a.download = filename;
@@ -966,7 +1460,7 @@
 
     // Forgets this browser's visitors (data/visitors.json stays). Resolves when the map is redrawn.
     async reset() {
-      this._local = { entries: [], links: [] };
+      this._local = { entries: [], links: [], playlists: [], sentences: [] };
       this._save();
       this.newVisitor();
       await this._whenReady;
@@ -1018,6 +1512,13 @@
   function bump(v, piece, weight) {
     const h = hash(piece);
     v[h % WORD_DIM] += (h & 0x80000000 ? -1 : 1) * weight;
+  }
+
+  // 'ko', 'ja' or 'other': songs.csv's language column, else guessed from the letters of the title and artist.
+  // Guessed listening vectors come from songs of the same group.
+  function langOf(s) {
+    const l = s.language || (/[가-힣]/.test(s.title + s.artist) ? 'ko' : /[\u3040-\u30ff]/.test(s.title + s.artist) ? 'ja' : '');
+    return l === 'ko' || l === 'ja' ? l : 'other';
   }
 
   function readStats(row, names) {
@@ -1192,6 +1693,52 @@
     let s = '';
     for (const b of new Uint8Array(v.buffer, v.byteOffset, v.byteLength)) s += String.fromCharCode(b);
     return btoa(s);
+  }
+
+  // data/listening.json: { dim, share, songs: [{ id, v (int8 base64), s }], bridge: { W (384 x dim float32 base64), b } }
+  function readListening(data) {
+    if (!data || !Array.isArray(data.songs)) return null;
+    const byId = new Map(data.songs.map(e => [e.id, unit(decodeQ8(e.v, e.s))]));
+    const level = new Map(data.songs.map(e => [e.id, e.l || 't']));
+    return {
+      dim: data.dim, share: data.share ?? 0.5, shares: data.shares || null, level, byId,
+      W: decodeF32(data.bridge.W), b: Float32Array.from(data.bridge.b),
+    };
+  }
+
+  // The listening vector guessed from a text vector (for sentences, and songs that are not in the playlists).
+  function bridge(L, t) {
+    const d = L.dim, out = Float32Array.from(L.b);
+    for (let i = 0; i < t.length; i++) {
+      const x = t[i];
+      if (!x) continue;
+      for (let j = 0, k = i * d; j < d; j++, k++) out[j] += x * L.W[k];
+    }
+    return out;
+  }
+
+  // A JSONP request (Deezer sends no CORS header, but answers JSONP): resolves to the data.
+  function jsonp(url, timeout = 8000) {
+    return new Promise((resolve, reject) => {
+      const name = '__music' + Math.random().toString(36).slice(2), tag = document.createElement('script');
+      const done = (err, data) => {
+        clearTimeout(timer);
+        delete window[name];
+        tag.remove();
+        if (err) reject(err); else resolve(data);
+      };
+      const timer = setTimeout(() => done(new Error('timeout')), timeout);
+      window[name] = data => done(null, data);
+      tag.onerror = () => done(new Error('network'));
+      tag.src = url + (url.includes('?') ? '&' : '?') + 'output=jsonp&callback=' + name;
+      document.head.appendChild(tag);
+    });
+  }
+
+  // Deezer preview links carry their end time (exp=…); iTunes ones never expire.
+  function expired(url) {
+    const m = /exp=(\d+)/.exec(url || '');
+    return !!m && Number(m[1]) * 1000 < Date.now() + 60000;
   }
 
   function itunesUrl(term, country, limit) {

@@ -123,7 +123,13 @@ function drawFlying() {
 // 지도 보기: the map without putting a song in first (from #1), or with today's song (from #7).
 function openMap() {
   goTo(3);
-  if (todaysSong && mySong) {   // the draw is the first step from the visitor's song
+  const picked = typeof kept !== 'undefined' ? kept.map(it => it.song) : [];
+  if (picked.length) {   // my playlist from the vending machine, from my song when there is one
+    trail = mySong ? [mySong, ...picked] : picked;
+    trailCmp = trail.map((s, i) => (i ? music.compare(trail[i - 1], s) : null));
+    trailAt = millis();
+    music.focus(current(), playZoom());
+  } else if (todaysSong && mySong) {   // the draw is the first step from the visitor's song
     trail = [mySong, todaysSong.song];
     trailCmp = [null, { ...music.compare(mySong, todaysSong.song), why: todaysSong.why }];
     trailAt = millis();
@@ -219,7 +225,7 @@ function drawMapScreen() {
   drawZoomControls(mapArea);
   if (song) drawDock({ x: area.x, y: area.y + area.h - dockH, w: area.w, h: dockH });
   else drawHint(mapArea, '점을 누르면 그 곡에서 플레이리스트가 시작돼요');
-  bottomButtons(mySong ? '오늘의 곡 뽑으러 가기 ▶' : null, () => { stopPreview(); goTo(4); });
+  bottomButtons(coin ? '자판기로 돌아가기 ▶' : null, () => { stopPreview(); goTo(8); });
 }
 
 // Inside the map area, with `draw` clipped to it.

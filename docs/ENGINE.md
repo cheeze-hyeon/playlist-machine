@@ -27,6 +27,18 @@ Reading thousands of songs and laying out the map takes a minute and a half, so 
 
 Without an index, the machine reads and lays out every song itself, which is fine for a few hundred songs.
 
+### What people play together
+
+Words alone match songs by theme (two break-up songs in different languages look alike). So each song also has a *listening vector*: from Spotify's Million Playlist Dataset (200 of its 1,000 slices, about 200,000 public playlists), word2vec was trained over the playlists, so songs that people put in the same playlists get similar vectors. `data/listening.json` holds one per song (built by `~/teamgame_git/mpd_local/mpd_build.py`, outside the repo):
+
+- songs found in the playlists: their own vector;
+- songs whose artist is there but not the song: the artist's songs blended with a guess;
+- the rest (most Korean songs): the average of their closest songs by words that are in the playlists, among songs in the same language;
+- visitors' new songs: the same, worked out in the browser (or a learned *bridge* from the 384 word numbers while too few songs are ready);
+- sentences: none; they are matched by meaning, and the closest song then goes into the card reader.
+
+`song.vec` is then the word part followed by the listening part, scaled so that a similarity is `(1 - share) × words + share × listening` (`listening.json`'s `share`, or the `listeningShare` option; sentences use `sentenceShare`, 0: they are matched by meaning only). Without `listening.json` the engine works as before.
+
 ## A song
 
 | Field | What it is |
@@ -37,7 +49,9 @@ Without an index, the machine reads and lays out every song itself, which is fin
 | `tags` | `['청량', '여름']`, without `#` |
 | `description` | from songs.csv |
 | `comments` | visitors' sentences: `[{ text, by, time }]` |
-| `stats` | `{ energy, valence }`, 0 to 1, when songs.csv has them |
+| `stats` | `{ energy, valence, acoustic, tempo }`, 0 to 1, when songs.csv has them |
+| `popularity` | 0 to 1 from songs.csv's `popularity` (0-100), or `null`. Among close songs a popular one wins a near tie (option `popularity`, 0.8). |
+| `language` | from songs.csv (`ko`, `en`, `ja`…), else guessed from the letters; songs not in the playlists data get their listening vector from songs of the same language |
 | `cover` | album cover image URL (`loadImage(song.cover)`); see `details()` |
 | `preview` | 30-second preview audio URL (`new Audio(song.preview).play()`); see `details()` |
 | `year`, `alt_name` | release year; other title, e.g. `Through the Night · IU` |
@@ -101,6 +115,54 @@ Options: `count` (5), `serendipity` (0 to 1, default 0.3: 0 = only the closest s
 
 **`music.compare(a, b)`**: how two songs relate, for showing the numbers between them: `{ similarity, rank, of, closeness, why, sharedTags, sameGenre, energy: [a, b], valence: [a, b] }`. `b` is `a`'s `rank`-th closest song of `of`; `closeness` is the same from 0 to 1 (1: the closest). Songs without energy or valence in songs.csv (visitors') get the average of their closest songs'.
 
+## The vending machine
+
+The visitor's song, or a sentence, is the coin; the machine's nine buttons each find a song from it in a different way.
+
+**`await music.describe('비 오는 날 창밖을 보며 듣는 노래')`** turns a sentence into a coin: an object like a song (`title` is the sentence, `sentence: true`, `genre` the commonest among its closest songs) that `vend()`, `compare()`, `recommend()`, `similarities()` and the views below accept. It needs the language model (`null` without it).
+
+**`music.playlist(coin, { count, exclude, variety, after })`**: a whole playlist for the coin (the machine's green "플리 통째로" screen): `count` (10) songs close to it, at most two by one artist, spread out a little (`variety`, 0.35: each pick also pays for how close it is to the songs already picked), in playing order (each song leads to the closest of the rest, starting from `after` or the coin). Items look like `recommend()`'s, with `mode: 'list'`.
+
+**`music.vend(coin, mode, { exclude })`**: one song, `{ song, mode, similarity, target, stat, sign, why, sharedTags, sameGenre }`. `exclude`: songs already given.
+
+| mode | |
+| --- | --- |
+| `twin` | the closest song |
+| `like` | a close song, other artists and genres favoured (like `pick`) |
+| `jump` | the closest song of another genre |
+| `up`, `down` | the closest song to a step toward more / less energy, among songs that really have more / less |
+| `flip` | the same toward the other brightness (darker if the coin is bright) |
+| `hate` | the furthest song of the coin's genre |
+| `far` | the furthest song of all |
+| `random` | any song, to compare with |
+
+`target` (for `up`, `down`, `flip`) is the point the button aimed at, a vector; `stat` is `'energy'` or `'valence'`, `sign` +1 more or −1 less.
+
+| | |
+| --- | --- |
+| `music.similarities(coin)` | similarity to every song, in the order of `music.songs` (a `Float32Array`) |
+| `music.vectorOf(x)` | the 388 numbers of a song or coin: 384 from its words, then energy, valence, acoustic, tempo |
+| `music.textOf(x)` | the words it was read from |
+| `music.direction(name)` | a direction through the songs, as a unit vector: `'energy'`, `'valence'` (high songs' average minus low songs'), `'tag:여름'` (songs with the tag minus all songs), `'axis:0'`–`'axis:2'` (the map's axes) |
+| `music.along(x, name)`, `music.alongAll(name)` | where a song, coin or vector sits along a direction; the same for every song |
+| `music.plane(a, b)` | the flat slice that holds both a and b: `{ at(x) -> [x, y], all }`. The angle between them there is their real angle. |
+| `music.shownShare(a, b, nameX, nameY)` | how much of the real distance between a and b a picture along two directions shows (0 to 1) |
+| `music.topTags(n)` | the commonest tags, `[[tag, count], ...]` |
+| `music.savePlaylist({ coin, songs: [{ song, mode }], by })` | keeps a visitor's playlist for the day's record |
+| `music.playlists` | every saved playlist, oldest first: `{ time, by, coin: { id } or { text }, songs: [{ id, mode }] }`; `download()` saves them in visitors.json too |
+
+### Reading, song arithmetic, and other visitors
+
+| | |
+| --- | --- |
+| `await music.reading(x)` | how the language model reads a song or coin, for showing it: `{ text, tokens, tokenVectors, pooled, centred, vector }`. `tokens` are the model's real pieces (`▁que`, `ry`, `▁가`, …) with `<s>` and `</s>`; each has 384 numbers in `tokenVectors`; `pooled` is their average, `centred` the same minus the average song (`music.averageSong()`), which is the song's 384. |
+| `music.combine([{ x, sign }], count)` | song arithmetic, like word vectors (A − B + C): the sum made length 1, and the closest songs to it, leaving out the terms. `x` may be a vector, e.g. a song plus some of `direction('energy')` (the mixer). |
+| `music.rankAlong(x, name)` | where x sits along a direction among all songs, 0 to 1 (the hexagon) |
+| `music.noteSentence(coin, by)`, `music.sentences` | sentences visitors used, with their names and times (saved in visitors.json) |
+| `await music.echoes(x, count)` | what earlier visitors said that means much the same as x: `[{ text, by, time, similarity, song, kept }]`, closest first; `kept` are the songs they kept from it |
+
+Song search (`suggest`, `details`) uses Deezer (free, no key, about 10 searches a second, through JSONP) with iTunes as the fallback (`search: 'itunes'` to use only iTunes). Deezer's preview links expire after a while; `details(song, callback, { fresh: true })` looks one up again, and the preview player does that by itself when a link has run out.
+
 ## The map
 
 **`music.drawMap(options)`** draws every song in 3D: far songs smaller and fainter, gold guestbook lines, and (zoomed far in) lines to each song's closest songs. Call it in `draw()`. It does not draw a background.
@@ -141,6 +203,9 @@ Camera and mouse:
 ```js
 new MusicEngine(data, {
   index: null,         // data/index.json
+  listening: null,     // data/listening.json (what people play together)
+  listeningShare: null, sentenceShare: 0,
+  popularity: 0.8,     // how much popularity breaks near ties among close songs (0: not at all)
   visitors: null,      // earlier visitors (data/visitors.json)
   mapSize: 700,        // the map's spread along each axis
   axisPull: 0.005,     // how strongly songs keep to their place on the axes, against similar songs' pull

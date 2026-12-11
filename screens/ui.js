@@ -19,6 +19,7 @@ function preloadArt() {
   for (const n of ICONS) art['icon_' + n] = loadImage(`assets/ui/icon_${n}.png`);
   for (let i = 1; i <= 4; i++) art['cover_' + i] = loadImage(`assets/ui/cover_${i}.jpg`);
   art.paper = loadImage('assets/ui/paper.jpg');
+  for (const k of ['twin', 'like', 'jump', 'up', 'down', 'flip', 'hate', 'far', 'random']) art['product_' + k] = loadImage(`assets/ui/product_${k}.png`);
   machineLayout = loadJSON('assets/ui/vending_machine.json');
 }
 
@@ -127,7 +128,7 @@ function pillImage(hex) {   // the pill picture coloured once per colour (tintin
 function drawPill(x, y, w, h, hex = TINT.cream) {
   const img = pillImage(hex), sw = img.width, sh = img.height, sc = sh * 0.5, dc = min(h * 0.5, w / 2);
   image(img, x, y, dc, h, 0, 0, sc, sh);
-  image(img, x + dc, y, w - 2 * dc, h, sc, 0, sw - 2 * sc, sh);
+  if (w - 2 * dc >= 0.5) image(img, x + dc, y, w - 2 * dc, h, sc, 0, sw - 2 * sc, sh);   // (a width of 0 would draw it whole)
   image(img, x + w - dc, y, dc, h, sw - sc, 0, sc, sh);
 }
 
@@ -302,38 +303,67 @@ function drawCover(song, x, y, s) {
 
 let previewAudio = null;
 let previewSong = null;
+let lastPlayed = null;            // the song in the now-playing bar: what is playing, or the last one played
+let previewMissing = new Set();   // songs no store has a preview for (ids)
+let audioEl = null;               // one audio element for every preview, unlocked by the first tap
+const SILENCE = 'data:audio/wav;base64,UklGRigAAABXQVZFZm10IBIAAAABAAEARKwAAIhYAQACABAAAABkYXRhAgAAAAEA';
+
+// Phones only let sound start from a tap; sound that starts later (when a card drops out) needs an audio
+// element that a tap has played once. sketch.js calls this on every press.
+function unlockAudio() {
+  if (audioEl) return;
+  audioEl = new Audio();
+  audioEl.preload = 'auto';
+  audioEl.src = SILENCE;
+  audioEl.play().then(() => audioEl.pause()).catch(() => {});
+}
 
 // options: { onEnd (instead of stopping), quiet (no YouTube when there is no preview) }
 function playPreview(song, options = {}) {
   stopPreview();
   previewSong = song;
-  if (!song.preview) {   // not looked up yet: look it up, then play
+  if (lastPlayed !== song) {
+    lastPlayed = song;
+    if (typeof onNowPlaying === 'function') onNowPlaying(song);   // the phone follows what you hear (phone.js)
+  }
+  const ends = /exp=(\d+)/.exec(song.preview || ''), stale = ends && Number(ends[1]) * 1000 < Date.now() + 60000;
+  if (!song.preview || stale) {   // not looked up yet, or its link has run out: look it up, then play
     music.details(song, s => {
       if (previewSong !== song) return;   // something else was played meanwhile
       if (s.preview) playPreview(s, options);
       else {
         previewSong = null;
+        previewMissing.add(song.id);
         if (options.onMissing) options.onMissing(song);
         else if (s.youtube && !options.quiet) window.open(s.youtube);
       }
     });
     return;
   }
-  previewAudio = new Audio(song.preview);
+  previewMissing.delete(song.id);
+  previewAudio = audioEl || new Audio();
+  previewAudio.onended = null;
+  previewAudio.onerror = null;
+  previewAudio.src = song.preview;
   previewAudio.onended = () => (options.onEnd ? options.onEnd() : stopPreview());
-  previewAudio.play().catch(() => {});
+  previewAudio.onerror = () => {   // a link that stopped working: look it up again once
+    if (previewSong !== song || options.retried) return;
+    previewAudio = null;
+    music.details(song, s => previewSong === song && playPreview(s, { ...options, retried: true }), { fresh: true });
+  };
+  previewAudio.play().catch(() => {});   // not allowed yet (no tap): it shows as paused, a tap plays it
 }
 
 function stopPreview() {
-  if (previewAudio) previewAudio.pause();
+  if (previewAudio) { previewAudio.onended = null; previewAudio.onerror = null; previewAudio.pause(); }
   previewAudio = null;
   previewSong = null;
 }
 
+// Play / pause, like a phone: pausing keeps the song in the now-playing bar.
 function togglePreview(song) {
-  if (previewSong === song && previewAudio && previewAudio.paused) previewAudio.play();
-  else if (previewSong === song) stopPreview();
-  else playPreview(song);
+  if (previewSong === song && previewAudio) previewAudio.paused ? previewAudio.play() : previewAudio.pause();
+  else if (previewSong !== song) playPreview(song);
 }
 
 // Playing, or being looked up to play (not paused).
